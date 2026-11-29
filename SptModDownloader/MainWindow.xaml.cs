@@ -575,10 +575,13 @@ public sealed partial class MainWindow : Window
         }
 
         var hide = HideVerifiedBox.IsChecked == true;
+        var problemsOnly = ProblemsOnlyBox.IsChecked == true;
         ScanView.ItemsSource = scan.Items
-            .Where(i => !hide || i.Confidence != ScanConfidence.Verified || i.VersionDiffers)
-            // Things that need a look first, then version mismatches.
-            .OrderByDescending(i => i.Confidence)
+            .Where(i => !hide || i.Confidence != ScanConfidence.Verified || i.VersionDiffers || i.HasProblems)
+            .Where(i => !problemsOnly || i.HasProblems)
+            // Compatibility problems first, then things that need a look, then version mismatches.
+            .OrderByDescending(i => i.HasProblems)
+            .ThenByDescending(i => i.Confidence)
             .ThenByDescending(i => i.VersionDiffers)
             .ThenBy(i => i.Side)
             .ThenBy(i => i.Item, StringComparer.OrdinalIgnoreCase)
@@ -588,6 +591,10 @@ public sealed partial class MainWindow : Window
         int N(ScanConfidence c) => scan.Count(c);
         var differs = scan.Items.Count(i => i.VersionDiffers);
         ScanSummary.Text =
+            (scan.ProblemCount > 0
+                ? $"{scan.ProblemCount} compatibility problems (shown first). "
+                : "No compatibility problems: SPT version, dependencies and incompatibilities all check out. ") +
+            (scan.SptVersion is null ? "" : $"SPT {scan.SptVersion}. ") +
             $"{items.Count(i => i.Side == ScanSide.Client)} client plugins, {items.Count(i => i.Side == ScanSide.Server)} server mods on disk. " +
             $"Verified {N(ScanConfidence.Verified)}, tracked {N(ScanConfidence.Tracked)}, identified from dll {N(ScanConfidence.Identified)}, " +
             $"name only {N(ScanConfidence.Likely)}, not on the list {N(ScanConfidence.Unlisted)}, unknown {N(ScanConfidence.Unknown)}. " +
@@ -605,7 +612,7 @@ public sealed partial class MainWindow : Window
         var text = new System.Text.StringBuilder(ScanSummary.Text).AppendLine().AppendLine();
         foreach (var i in _scan.Items.OrderBy(i => i.Confidence).ThenBy(i => i.Side).ThenBy(i => i.Item, StringComparer.OrdinalIgnoreCase))
         {
-            text.AppendLine($"{i.ConfidenceLabel}\t{i.SideLabel}\t{i.ItemLabel}\t{i.DisplayName}\t{i.DiskVersionLabel}\t{i.VersionNote}\t{i.Evidence}");
+            text.AppendLine($"{i.ConfidenceLabel}\t{i.SideLabel}\t{i.ItemLabel}\t{i.DisplayName}\t{i.DiskVersionLabel}\t{i.VersionNote}\t{string.Join(" | ", i.Problems)}\t{i.Evidence}");
         }
 
         var package = new DataPackage();

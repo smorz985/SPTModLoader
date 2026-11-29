@@ -57,17 +57,53 @@ public sealed record ScannedItem(
     };
     public string ListVersion => ListEntry?.Version ?? "";
 
-    /// <summary>Disk version known and different from the list's.</summary>
-    public bool VersionDiffers => ListEntry?.Version is { } lv && DiskVersion is { } dv &&
+    /// <summary>Compatibility problems SPT or BepInEx would hit loading this item.</summary>
+    public IReadOnlyList<string> Problems { get; init; } = [];
+    public bool HasProblems => Problems.Count > 0;
+    public string ProblemsLabel => string.Join(Environment.NewLine, Problems.Select(p => "⚠ " + p));
+
+    /// <summary>Version the mod's dll on disk declares, and the one the same dll in the list's archive declares.</summary>
+    public string? DiskDllVersion { get; init; }
+    public string? ListDllVersion { get; init; }
+
+    /// <summary>-1 older than the list, 1 newer, 0 same; null when the dlls could not be compared.</summary>
+    public int? DllComparison => SemVer.Compare(DiskDllVersion, ListDllVersion) is { } c ? Math.Sign(c) : null;
+
+    /// <summary>
+    /// Installed version differs from the list's. Compared dll to dll when possible (both numbered by the
+    /// mod's author); otherwise the version on disk against sp-mod.com's version string.
+    /// </summary>
+    public bool VersionDiffers => DllComparison is { } c ? c != 0
+        : !VersionFromDllOnly && StringsDiffer;
+
+    /// <summary>
+    /// The disk version is only what the dll says and there is no list archive to compare it with:
+    /// a different number may just be the author numbering the dll differently from the sp-mod.com page.
+    /// </summary>
+    private bool VersionFromDllOnly => Confidence is ScanConfidence.Identified or ScanConfidence.Likely or ScanConfidence.Unlisted;
+
+    private bool StringsDiffer => ListEntry?.Version is { } lv && DiskVersion is { } dv &&
         !string.Equals(Normalize(lv), Normalize(dv), StringComparison.Ordinal);
 
-    public string VersionNote => VersionDiffers ? $"list has {ListEntry!.Version}" : "";
+    public string VersionNote => DllComparison switch
+    {
+        < 0 => $"older than list (dll {DiskDllVersion} < {ListDllVersion})",
+        > 0 => $"newer than list (dll {DiskDllVersion} > {ListDllVersion})",
+        _ when VersionDiffers => $"list has {ListEntry!.Version}",
+        _ when StringsDiffer => $"list page says {ListEntry!.Version} (not comparable without its archive)",
+        _ => "",
+    };
 
     private static string Normalize(string v) => v.Trim().TrimStart('v', 'V').Split('+')[0].TrimEnd('0', '.');
 }
 
 public sealed record ScanReport(IReadOnlyList<ScannedItem> Items)
 {
+    /// <summary>SPT's version, read from SPTarkov.Server.Core.dll.</summary>
+    public string? SptVersion { get; init; }
+
+    public int ProblemCount => Items.Sum(i => i.Problems.Count);
+
     public int Count(ScanConfidence c) => Items.Count(i => i.Confidence == c);
 }
 
@@ -105,11 +141,16 @@ public static class ModScanner
             .Where(x => x.Key.Length >= 4)
             .ToList();
 
+        // What SPT / BepInEx would complain about when loading.
+        var sptVersion = ModCompatibility.SptVersion(spt);
+        var problems = ModCompatibility.Check(ModCompatibility.FindInstalled(spt), sptVersion, g => byGuid.GetValueOrDefault(g)?.Name);
+
         var items = new List<ScannedItem>();
         foreach (var (side, relative) in Units(spt))
         {
             ct.ThrowIfCancellationRequested();
-            items.Add(Identify(spt, side, relative, list, fileOwners, archiveFiles, extras, byGuid, nameKeys));
+            var item = Identify(spt, side, relative, list, fileOwners, archiveFiles, extras, byGuid, nameKeys);
+            items.Add(CompareDlls(spt, item, archiveFiles) with { Problems = problems.GetValueOrDefault(relative) ?? [] });
         }
 
         // List mods no folder was attributed to. Many (stickers, texture packs, Fika sync addons) put
@@ -123,7 +164,55 @@ public static class ModScanner
             items.Add(FindEmbedded(spt, entry, filesByEntry[entry].Select(x => (x.Target, x.Size, x.Archive)).ToList(), manifests));
         }
 
-        return new ScanReport(items);
+        return new ScanReport(items) { SptVersion = sptVersion };
+    }
+
+    /// <summary>
+    /// Version, compared the way SPT sees it: the mod dll on disk against the same dll in the list's archive.
+    /// Both are numbered by the mod's author, unlike sp-mod.com's version string.
+    /// </summary>
+    private static ScannedItem CompareDlls(SptInstall spt, ScannedItem item, Dictionary<string, List<ArchiveFile>> archiveFiles)
+    {
+        if (item.ListEntry is null || item.Item.Length == 0)
+        {
+            return item;
+        }
+
+        var full = Path.Combine(spt.Root, item.Item);
+        var dlls = Directory.Exists(full)
+            ? Directory.EnumerateFiles(full, "*.dll", SearchOption.AllDirectories)
+            : File.Exists(full) ? [full] : [];
+        foreach (var dll in dlls.Take(40))
+        {
+            var target = Normalize(Path.GetRelativePath(spt.Root, dll));
+            var shipped = archiveFiles.GetValueOrDefault(target)?.FirstOrDefault(a => a.Entry == item.ListEntry);
+            if (shipped is null || DllMetadata.Read(dll) is not { IsMod: true } disk)
+            {
+                continue;
+            }
+
+            if (new FileInfo(dll).Length == shipped.Size)
+            {
+                return item with { DiskDllVersion = disk.Version, ListDllVersion = disk.Version };
+            }
+
+            try
+            {
+                if (ModInstaller.ReadEntry(shipped.ArchivePath, shipped.EntryKey) is { } bytes &&
+                    DllMetadata.Read(new MemoryStream(bytes), Path.GetFileName(dll)) is { IsMod: true } listed)
+                {
+                    return item with { DiskDllVersion = disk.Version, ListDllVersion = listed.Version };
+                }
+            }
+            catch (Exception)
+            {
+                // Archive unreadable: fall back to comparing with sp-mod.com's version string.
+            }
+
+            return item with { DiskDllVersion = disk.Version };
+        }
+
+        return item;
     }
 
     private static ScannedItem FindEmbedded(SptInstall spt, ModEntry entry, List<(string Target, long Size, string Archive)> files, IReadOnlyList<InstalledMod> manifests)
@@ -202,7 +291,7 @@ public static class ModScanner
         }
     }
 
-    private sealed record ArchiveFile(ModEntry Entry, long Size, string Archive);
+    private sealed record ArchiveFile(ModEntry Entry, long Size, string Archive, string ArchivePath, string EntryKey);
 
     /// <summary>Every file in every cached archive of the list (and of local mods), by install target.</summary>
     private static Dictionary<string, List<ArchiveFile>> IndexArchives(SptInstall spt, IReadOnlyList<ModEntry> list, string? cacheDir, CancellationToken ct)
@@ -232,7 +321,7 @@ public static class ModScanner
                         index[key] = owners = [];
                     }
 
-                    owners.Add(new ArchiveFile(entry, f.Size, Path.GetFileName(archive)));
+                    owners.Add(new ArchiveFile(entry, f.Size, Path.GetFileName(archive), archive, f.EntryKey));
                 }
             }
             catch (Exception)
@@ -467,8 +556,6 @@ public static class ModScanner
 
     // ---------- dll metadata ----------
 
-    public readonly record struct DllInfo(string? Guid, string? Name, string? Version, string Source);
-
     private static DllInfo? ReadMetadata(SptInstall spt, List<string> files, ScanSide side, string relative)
     {
         var unitName = UnitName(relative);
@@ -482,8 +569,8 @@ public static class ModScanner
         DllInfo? fallback = null;
         foreach (var dll in dlls)
         {
-            var info = ReadDll(Path.Combine(spt.Root, dll), side);
-            if (info is { Name: not null } && !info.Value.Source.StartsWith("file version", StringComparison.Ordinal))
+            var info = DllMetadata.Read(Path.Combine(spt.Root, dll));
+            if (info is { Name: not null, IsMod: true })
             {
                 return info;
             }
@@ -493,254 +580,4 @@ public static class ModScanner
 
         return fallback;
     }
-
-    /// <summary>
-    /// Client: the [BepInPlugin(guid, name, version)] attribute. Server (SPT 4): the record deriving from
-    /// AbstractModMetadata, whose Name/Version/ModGuid are string constants in its constructor or getters.
-    /// Falls back to the file version. The dll is read as data, never loaded.
-    /// </summary>
-    public static DllInfo? ReadDll(string path, ScanSide side = ScanSide.Client)
-    {
-        try
-        {
-            using var stream = File.OpenRead(path);
-            using var pe = new PEReader(stream);
-            if (!pe.HasMetadata)
-            {
-                return null;
-            }
-
-            var md = pe.GetMetadataReader();
-            var plugin = ReadBepInPlugin(md);
-            if (plugin is not null)
-            {
-                return plugin;
-            }
-
-            var server = ReadServerMetadata(md, pe);
-            if (server is not null)
-            {
-                return server;
-            }
-
-            var fv = FileVersionInfo.GetVersionInfo(path);
-            var version = fv.ProductVersion ?? fv.FileVersion;
-            var name = string.IsNullOrWhiteSpace(fv.ProductName) ? md.GetString(md.GetAssemblyDefinition().Name) : fv.ProductName;
-            return new DllInfo(null, name, version, $"file version of {Path.GetFileName(path)}: {name} {version}");
-        }
-        catch (Exception ex) when (ex is IOException or BadImageFormatException or InvalidOperationException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
-    private static DllInfo? ReadBepInPlugin(MetadataReader md)
-    {
-        foreach (var handle in md.CustomAttributes)
-        {
-            var attr = md.GetCustomAttribute(handle);
-            if (attr.Constructor.Kind != HandleKind.MemberReference)
-            {
-                continue;
-            }
-
-            var ctor = md.GetMemberReference((MemberReferenceHandle)attr.Constructor);
-            if (ctor.Parent.Kind != HandleKind.TypeReference ||
-                md.GetString(md.GetTypeReference((TypeReferenceHandle)ctor.Parent).Name) != "BepInPlugin")
-            {
-                continue;
-            }
-
-            var blob = md.GetBlobReader(attr.Value);
-            if (blob.ReadUInt16() != 1)
-            {
-                continue;
-            }
-
-            var guid = blob.ReadSerializedString();
-            var name = blob.ReadSerializedString();
-            var version = blob.ReadSerializedString();
-            return new DllInfo(guid, name, version, $"BepInPlugin {guid} \"{name}\" {version}");
-        }
-
-        return null;
-    }
-
-    private static DllInfo? ReadServerMetadata(MetadataReader md, PEReader pe)
-    {
-        foreach (var typeHandle in md.TypeDefinitions)
-        {
-            var type = md.GetTypeDefinition(typeHandle);
-            if (!IsModMetadata(md, type))
-            {
-                continue;
-            }
-
-            var values = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var methodHandle in type.GetMethods())
-            {
-                var method = md.GetMethodDefinition(methodHandle);
-                var methodName = md.GetString(method.Name);
-                if (method.RelativeVirtualAddress == 0)
-                {
-                    continue;
-                }
-
-                var il = pe.GetMethodBody(method.RelativeVirtualAddress).GetILBytes();
-                if (il is null)
-                {
-                    continue;
-                }
-
-                if (methodName == ".ctor")
-                {
-                    // Init-style properties: ldstr "x" [newobj Version(string)] stfld <Name>k__BackingField
-                    foreach (var (field, value) in StringStores(md, il))
-                    {
-                        values.TryAdd(field, value);
-                    }
-                }
-                else if (methodName.StartsWith("get_", StringComparison.Ordinal) && LastString(md, il) is { } value)
-                {
-                    // Expression-bodied overrides: get_Name => "x"
-                    values.TryAdd(methodName[4..], value);
-                }
-            }
-
-            values.TryGetValue("Name", out var name);
-            values.TryGetValue("Version", out var version);
-            values.TryGetValue("ModGuid", out var guid);
-            values.TryGetValue("Author", out var author);
-            if (name is null && version is null && guid is null)
-            {
-                return null;
-            }
-
-            return new DllInfo(guid, name, version,
-                $"server metadata {guid} \"{name}\" {version}" + (author is null ? "" : $" by {author}"));
-        }
-
-        return null;
-    }
-
-    /// <summary>SPT 4.0 mods derive from AbstractModMetadata; SPT 4.1 mods implement IModMetadata.</summary>
-    private static bool IsModMetadata(MetadataReader md, TypeDefinition type)
-    {
-        if (type.BaseType.Kind == HandleKind.TypeReference &&
-            md.GetString(md.GetTypeReference((TypeReferenceHandle)type.BaseType).Name) == "AbstractModMetadata")
-        {
-            return true;
-        }
-
-        foreach (var handle in type.GetInterfaceImplementations())
-        {
-            var iface = md.GetInterfaceImplementation(handle).Interface;
-            if (iface.Kind == HandleKind.TypeReference && md.GetString(md.GetTypeReference((TypeReferenceHandle)iface).Name) == "IModMetadata")
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>Pairs of (property, last string loaded) for each store to an auto-property backing field.</summary>
-    private static IEnumerable<(string Field, string Value)> StringStores(MetadataReader md, byte[] il)
-    {
-        string? last = null;
-        foreach (var (op, token) in Instructions(il))
-        {
-            if (op == 0x72)
-            {
-                last = md.GetUserString(MetadataTokens.UserStringHandle(token & 0xFFFFFF));
-            }
-            else if (op == 0x7D && last is not null)
-            {
-                var handle = MetadataTokens.EntityHandle(token);
-                var fieldName = handle.Kind switch
-                {
-                    HandleKind.FieldDefinition => md.GetString(md.GetFieldDefinition((FieldDefinitionHandle)handle).Name),
-                    HandleKind.MemberReference => md.GetString(md.GetMemberReference((MemberReferenceHandle)handle).Name),
-                    _ => null,
-                };
-                if (fieldName is not null && fieldName.StartsWith('<') && fieldName.IndexOf('>') is > 1 and var end)
-                {
-                    yield return (fieldName[1..end], last);
-                }
-
-                last = null;
-            }
-        }
-    }
-
-    private static string? LastString(MetadataReader md, byte[] il)
-    {
-        string? last = null;
-        foreach (var (op, token) in Instructions(il))
-        {
-            if (op == 0x72)
-            {
-                last = md.GetUserString(MetadataTokens.UserStringHandle(token & 0xFFFFFF));
-            }
-        }
-
-        return last;
-    }
-
-    /// <summary>Walks IL, yielding one-byte opcodes with their 4-byte token operand (0 when none).</summary>
-    private static IEnumerable<(int Op, int Token)> Instructions(byte[] il)
-    {
-        var i = 0;
-        while (i < il.Length)
-        {
-            int op = il[i++];
-            if (op == 0xFE)
-            {
-                if (i >= il.Length)
-                {
-                    yield break;
-                }
-
-                i += TwoByteOperandSize(il[i++]);
-                continue;
-            }
-
-            var size = OperandSize(op);
-            if (op == 0x45 && i + 4 <= il.Length)
-            {
-                size = 4 + 4 * BitConverter.ToInt32(il, i); // switch
-            }
-
-            var token = size == 4 && i + 4 <= il.Length ? BitConverter.ToInt32(il, i) : 0;
-            yield return (op, token);
-            i += size;
-        }
-    }
-
-    private static int OperandSize(int op) => op switch
-    {
-        >= 0x0E and <= 0x13 => 1,  // ldarg.s .. stloc.s
-        0x1F => 1,                 // ldc.i4.s
-        0x20 or 0x22 => 4,         // ldc.i4, ldc.r4
-        0x21 or 0x23 => 8,         // ldc.i8, ldc.r8
-        0x27 or 0x28 or 0x29 => 4, // jmp, call, calli
-        >= 0x2B and <= 0x37 => 1,  // short branches
-        >= 0x38 and <= 0x44 => 4,  // branches
-        0x6F or (>= 0x70 and <= 0x75) => 4, // callvirt, cpobj, ldobj, ldstr, newobj, castclass, isinst
-        0x79 or (>= 0x7B and <= 0x81) => 4, // unbox, ld/st fields, stobj
-        0x8C or 0x8D or 0x8F => 4, // box, newarr, ldelema
-        0xA3 or 0xA4 or 0xA5 => 4, // ldelem, stelem, unbox.any
-        0xC2 or 0xC6 or 0xD0 => 4, // refanyval, mkrefany, ldtoken
-        0xDD => 4,                 // leave
-        0xDE => 1,                 // leave.s
-        _ => 0,
-    };
-
-    private static int TwoByteOperandSize(int op) => op switch
-    {
-        0x06 or 0x07 or 0x15 or 0x16 or 0x1C => 4, // ldftn, ldvirtftn, initobj, constrained., sizeof
-        >= 0x09 and <= 0x0E => 2,                  // ldarg .. stloc
-        0x12 or 0x19 => 1,                         // unaligned., no.
-        _ => 0,
-    };
 }

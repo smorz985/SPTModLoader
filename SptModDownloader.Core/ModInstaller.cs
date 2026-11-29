@@ -55,6 +55,41 @@ public static class ModInstaller
         return null;
     }
 
+    /// <summary>One file of the archive, in memory (for reading a dll's metadata). Null when absent or too big.</summary>
+    public static byte[]? ReadEntry(string archivePath, string entryKey, long maxBytes = 64 * 1024 * 1024)
+    {
+        try
+        {
+            using var archive = new ArchiveFile(archivePath, NativeSevenZip.LibraryPath);
+            var entry = archive.Entries.FirstOrDefault(e => !e.IsFolder && e.FileName == entryKey);
+            if (entry is null || (long)entry.Size > maxBytes)
+            {
+                return null;
+            }
+
+            using var memory = new MemoryStream((int)entry.Size);
+            entry.Extract(memory);
+            return memory.ToArray();
+        }
+        catch (SevenZipException)
+        {
+            using var archive = ArchiveFactory.Open(archivePath);
+            var entry = archive.Entries.FirstOrDefault(e => !e.IsDirectory && e.Key == entryKey);
+            if (entry is null || entry.Size > maxBytes)
+            {
+                return null;
+            }
+
+            using var memory = new MemoryStream();
+            using (var stream = entry.OpenEntryStream())
+            {
+                stream.CopyTo(memory);
+            }
+
+            return memory.ToArray();
+        }
+    }
+
     /// <summary>Reads the archive's file list (headers only, fast) and works out where each file goes.</summary>
     public static InstallPlan Plan(string archivePath, SptInstall spt)
     {

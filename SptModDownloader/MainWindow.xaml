@@ -210,10 +210,11 @@
                 <Button x:Name="ScanButton" Content="Scan" Style="{StaticResource AccentButtonStyle}" Click="OnScanClick"
                         ToolTipService.ToolTip="Look at every client plugin and server mod folder and work out which mod and version it is. Changes nothing." />
                 <CheckBox x:Name="HideVerifiedBox" Content="Hide verified" Click="OnScanFilterClick" />
+                <CheckBox x:Name="ProblemsOnlyBox" Content="Problems only" Click="OnScanFilterClick" />
                 <Button Content="Copy report" Click="OnCopyScanClick" />
             </StackPanel>
             <TextBlock x:Name="ScanSummary" Grid.Row="1" TextWrapping="Wrap" Opacity="0.8" IsTextSelectionEnabled="True"
-                       Text="Scan reads BepInEx\plugins and user\mods. Verified: files match the downloaded archive byte for byte in size. Tracked: installed by this app. Identified: the dll's own GUID or name matches a list mod. Name only: just the folder name resembles one." />
+                       Text="Scan reads BepInEx\plugins and user\mods and checks them the way SPT and BepInEx do: SPT version, dependencies, incompatibilities, duplicates. Verified: files match the downloaded archive byte for byte in size. Tracked: installed by this app. Identified: the dll's own GUID or name matches a list mod. Name only: just the folder name resembles one." />
 
             <Grid Grid.Row="2" Padding="12,0" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
@@ -244,6 +245,8 @@
                             <TextBlock VerticalAlignment="Center" Text="{x:Bind SideLabel}" Opacity="0.7" />
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <TextBlock Text="{x:Bind ItemLabel}" TextTrimming="CharacterEllipsis" IsTextSelectionEnabled="True" />
+                                <TextBlock Text="{x:Bind ProblemsLabel}" Visibility="{x:Bind HasProblems}" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" IsTextSelectionEnabled="True" />
                                 <TextBlock Text="{x:Bind Evidence}" Opacity="0.6" Style="{StaticResource CaptionTextBlockStyle}"
                                            TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             </StackPanel>

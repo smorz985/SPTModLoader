@@ -11,6 +11,7 @@ namespace SptModDownloader;
 public sealed partial class MainWindow : Window
 {
     private readonly HttpClient _http;
+    private readonly ModDownloader _downloader;
     private readonly ModPipeline _pipeline;
     private readonly AppSettings _settings = AppSettings.Load();
 
@@ -30,7 +31,8 @@ public sealed partial class MainWindow : Window
 
         _http = ModDownloader.CreateHttpClient(wait => DispatcherQueue.TryEnqueue(() =>
             StatusText.Text = $"sp-mod.com rate limit hit; pausing {wait.TotalSeconds:0}s before continuing…"));
-        _pipeline = new ModPipeline(new ModDownloader(_http));
+        _downloader = new ModDownloader(_http);
+        _pipeline = new ModPipeline(_downloader);
 
         SptBox.Text = _settings.SptFolder ?? "";
         ListUrlBox.Text = _settings.ListUrl ?? ListUrlBox.Text;
@@ -38,6 +40,7 @@ public sealed partial class MainWindow : Window
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "SPT Mods");
 
         Closed += (_, _) => SaveSettings();
+        LoadSavedList();
     }
 
     // ---------- SPT folder ----------
@@ -84,28 +87,18 @@ public sealed partial class MainWindow : Window
         StatusText.Text = "Loading list…";
         try
         {
-            _list = await ModListScraper.LoadAsync(_http, ListUrlBox.Text);
-
-            foreach (var old in _all)
-            {
-                old.PropertyChanged -= OnEntryChanged;
-            }
-
-            _all.Clear();
-            _all.AddRange(_list.Entries);
-            foreach (var entry in _all)
-            {
-                entry.PropertyChanged += OnEntryChanged;
-            }
-
-            MarkInstalledVersions();
-            ApplyFilter();
-            UpdateSelectedText();
-
-            var mods = _all.Count(x => x.Kind == ModKind.Mod);
-            StatusText.Text = $"{_list.Name}: {mods} mods, {_all.Count - mods} addons, target SPT {_list.TargetSptVersion ?? "unknown"}. " +
-                              "Tick the ones you want, then Download & install.";
+            var url = ListUrlBox.Text.Trim();
+            var list = await ModListScraper.LoadAsync(_http, url);
+            ShowList(list);
             SaveSettings();
+
+            var cache = CacheBox.Text.Trim();
+            if (cache.Length > 0)
+            {
+                CacheStore.SaveList(cache, url, list);
+            }
+
+            await CheckStatusAsync(online: false);
         }
         catch (Exception ex)
         {
@@ -116,6 +109,104 @@ public sealed partial class MainWindow : Window
             LoadButton.IsEnabled = true;
             UpdateButtons();
         }
+    }
+
+    /// <summary>Shows the list saved by the last Load (no network), then checks it against the SPT folder.</summary>
+    private async void LoadSavedList()
+    {
+        var cache = CacheBox.Text.Trim();
+        if (cache.Length == 0 || CacheStore.LoadList(cache, ListUrlBox.Text) is not { } list)
+        {
+            return;
+        }
+
+        // TextChanged for the SPT box has not fired yet during startup.
+        _spt ??= SptInstall.TryDetect(SptBox.Text.Trim(), out _);
+        ShowList(list);
+        await CheckStatusAsync(online: false);
+    }
+
+    private void ShowList(ModList list)
+    {
+        _list = list;
+        foreach (var old in _all)
+        {
+            old.PropertyChanged -= OnEntryChanged;
+        }
+
+        _all.Clear();
+        _all.AddRange(list.Entries);
+        foreach (var entry in _all)
+        {
+            entry.PropertyChanged += OnEntryChanged;
+        }
+
+        MarkInstalledVersions();
+        ApplyFilter();
+        UpdateSelectedText();
+    }
+
+    private async void OnCheckClick(object sender, RoutedEventArgs e) => await CheckStatusAsync(online: true);
+
+    /// <summary>
+    /// Sets each row's status from the cache and the SPT folder and ticks unfinished mods.
+    /// Online, archives not yet matched to a mod are looked up on sp-mod.com (nothing is downloaded).
+    /// </summary>
+    private async Task CheckStatusAsync(bool online)
+    {
+        var cache = CacheBox.Text.Trim();
+        if (_spt is null || _all.Count == 0 || cache.Length == 0 || _cts is not null)
+        {
+            return;
+        }
+
+        if (OtherInstanceRunning())
+        {
+            StatusText.Text = OtherInstanceMessage;
+            return;
+        }
+
+        _cts = new CancellationTokenSource();
+        SetBusy(true);
+        StatusText.Text = online ? "Checking downloads and installed files (looking up unmatched archives online)…" : "Checking installed files…";
+        try
+        {
+            await ModStatusChecker.CheckAsync(_all, cache, _spt, online ? _downloader : null, _list?.TargetSptVersion, _cts.Token);
+            await Task.Yield();
+
+            int Count(ModStatus s) => _all.Count(x => x.Status == s);
+            var mods = _all.Count(x => x.Kind == ModKind.Mod);
+            StatusText.Text =
+                $"{_list?.Name}: {mods} mods, {_all.Count - mods} addons. " +
+                $"Installed {Count(ModStatus.Installed)}, update available {Count(ModStatus.Outdated)}, partial {Count(ModStatus.Partial)}, " +
+                $"downloaded but not installed {Count(ModStatus.Downloaded)}, not downloaded {Count(ModStatus.Pending)}" +
+                (Count(ModStatus.Manual) + Count(ModStatus.Failed) > 0 ? $", needs attention {Count(ModStatus.Manual) + Count(ModStatus.Failed)}" : "") +
+                ". Unfinished ones are ticked" + (online ? "." : "; use Check status to match the rest with downloaded archives.");
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = "Check cancelled.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Check failed: {ex.Message}";
+        }
+        finally
+        {
+            _cts.Dispose();
+            _cts = null;
+            SetBusy(false);
+            RefreshInstalled();
+        }
+    }
+
+    private const string OtherInstanceMessage =
+        "Another SPT Mod Installer is still running. Close it first so two copies don't write to the SPT folder at once.";
+
+    private static bool OtherInstanceRunning()
+    {
+        var me = Environment.ProcessId;
+        return Process.GetProcessesByName("SptModInstaller").Any(p => p.Id != me);
     }
 
     private void OnEntryChanged(object? sender, PropertyChangedEventArgs e)
@@ -188,6 +279,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (OtherInstanceRunning())
+        {
+            StatusText.Text = OtherInstanceMessage;
+            return;
+        }
+
         if (confirm && !await ConfirmAsync(targets.Count))
         {
             return;
@@ -253,6 +350,7 @@ public sealed partial class MainWindow : Window
     private void SetBusy(bool busy)
     {
         LoadButton.IsEnabled = !busy;
+        CheckButton.IsEnabled = !busy;
         CancelButton.IsEnabled = busy;
         SptBox.IsEnabled = !busy;
         UpdateButtons();
@@ -337,6 +435,12 @@ public sealed partial class MainWindow : Window
         if (_cts is not null)
         {
             StatusText.Text = "Wait for the current install to finish first.";
+            return;
+        }
+
+        if (OtherInstanceRunning())
+        {
+            StatusText.Text = OtherInstanceMessage;
             return;
         }
 

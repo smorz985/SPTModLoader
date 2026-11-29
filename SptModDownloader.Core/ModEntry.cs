@@ -5,7 +5,7 @@ namespace SptModDownloader.Core;
 
 public enum ModKind { Mod, Addon }
 
-public enum ModStatus { Pending, Downloading, Downloaded, Installing, Installed, Manual, Failed, Cancelled }
+public enum ModStatus { Pending, Downloading, Downloaded, Installing, Installed, Partial, Outdated, Manual, Failed, Cancelled }
 
 /// <summary>
 /// One mod or addon from a list. Property changes are raised on the synchronization
@@ -49,7 +49,12 @@ public sealed class ModEntry : INotifyPropertyChanged
         }
     }
 
-    public string StatusLabel => Status == ModStatus.Downloading ? $"Downloading {Progress:P0}" : Status.ToString();
+    public string StatusLabel => Status switch
+    {
+        ModStatus.Downloading or ModStatus.Installing => $"{Status} {Progress:P0}",
+        ModStatus.Outdated => "Update available",
+        _ => Status.ToString(),
+    };
 
     /// <summary>0..1</summary>
     public double Progress

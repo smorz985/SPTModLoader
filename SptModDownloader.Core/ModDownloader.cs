@@ -33,7 +33,8 @@ public sealed class ModDownloader(HttpClient http)
         string outputDir,
         string? sptVersion,
         int maxParallel = 4,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool downloadIfMissing = true)
     {
         Directory.CreateDirectory(outputDir);
         try
@@ -41,7 +42,7 @@ public sealed class ModDownloader(HttpClient http)
             await Parallel.ForEachAsync(
                 entries,
                 new ParallelOptions { MaxDegreeOfParallelism = maxParallel, CancellationToken = ct },
-                async (entry, token) => await DownloadAsync(entry, outputDir, sptVersion, token).ConfigureAwait(false))
+                async (entry, token) => await DownloadAsync(entry, outputDir, sptVersion, token, downloadIfMissing).ConfigureAwait(false))
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -50,13 +51,25 @@ public sealed class ModDownloader(HttpClient http)
         }
     }
 
-    public async Task DownloadAsync(ModEntry entry, string outputDir, string? sptVersion, CancellationToken ct)
+    /// <param name="downloadIfMissing">False: only find out which cached archive belongs to the entry (headers only).</param>
+    public async Task DownloadAsync(ModEntry entry, string outputDir, string? sptVersion, CancellationToken ct, bool downloadIfMissing = true)
     {
         entry.Status = ModStatus.Downloading;
         entry.Progress = 0;
         entry.Message = "";
         entry.ManualUrl = null;
         entry.ArchivePath = null;
+
+        // Known from an earlier run: no need to ask the site again.
+        if (CacheStore.FindArchive(outputDir, entry) is { } cached)
+        {
+            entry.ArchivePath = cached;
+            entry.FileName = Path.GetFileName(cached);
+            entry.Progress = 1;
+            entry.Status = ModStatus.Downloaded;
+            entry.Message = "Already downloaded";
+            return;
+        }
 
         try
         {
@@ -84,7 +97,7 @@ public sealed class ModDownloader(HttpClient http)
 
             using (response)
             {
-                await SaveAsync(entry, response, outputDir, ct).ConfigureAwait(false);
+                await SaveAsync(entry, response, outputDir, downloadIfMissing, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -98,7 +111,7 @@ public sealed class ModDownloader(HttpClient http)
         }
     }
 
-    private static async Task SaveAsync(ModEntry entry, HttpResponseMessage response, string outputDir, CancellationToken ct)
+    private static async Task SaveAsync(ModEntry entry, HttpResponseMessage response, string outputDir, bool downloadIfMissing, CancellationToken ct)
     {
         var finalUri = response.RequestMessage?.RequestUri;
 
@@ -128,6 +141,16 @@ public sealed class ModDownloader(HttpClient http)
             entry.Progress = 1;
             entry.Status = ModStatus.Downloaded;
             entry.Message = "Already downloaded";
+            CacheStore.RecordArchive(outputDir, entry, fileName);
+            return;
+        }
+
+        if (!downloadIfMissing)
+        {
+            entry.ArchivePath = null;
+            entry.Progress = 0;
+            entry.Status = ModStatus.Pending;
+            entry.Message = "Not downloaded";
             return;
         }
 
@@ -162,6 +185,7 @@ public sealed class ModDownloader(HttpClient http)
 
         entry.Progress = 1;
         entry.Status = ModStatus.Downloaded;
+        CacheStore.RecordArchive(outputDir, entry, fileName);
     }
 
     private Task<HttpResponseMessage> GetAsync(string url, CancellationToken ct) =>

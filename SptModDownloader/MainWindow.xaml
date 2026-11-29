@@ -58,8 +58,11 @@
                 </Grid.ColumnDefinitions>
                 <TextBox x:Name="ListUrlBox" Header="sp-mod.com list URL"
                          Text="https://sp-mod.com/list/134107/fika-coop-w-fwends" />
-                <Button x:Name="LoadButton" Grid.Column="1" VerticalAlignment="Bottom"
-                        Content="Load list" Style="{StaticResource AccentButtonStyle}" Click="OnLoadClick" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Bottom">
+                    <Button x:Name="LoadButton" Content="Load list" Style="{StaticResource AccentButtonStyle}" Click="OnLoadClick" />
+                    <Button x:Name="CheckButton" Content="Check status" Click="OnCheckClick"
+                            ToolTipService.ToolTip="Match downloaded archives to the list and compare them with the files in the SPT folder. Ticks unfinished mods." />
+                </StackPanel>
                 <TextBox x:Name="CacheBox" Grid.Column="2" Header="Download cache (archives are kept here)" />
                 <Button Grid.Column="3" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowseCacheClick" />
             </Grid>

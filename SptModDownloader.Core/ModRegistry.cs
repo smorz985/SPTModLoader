@@ -15,6 +15,12 @@ public sealed record InstalledMod
     public string? Archive { get; init; }
     public DateTimeOffset InstalledAt { get; init; }
 
+    /// <summary>
+    /// True while files are being copied. Stays true if the install was interrupted; <see cref="Files"/>
+    /// then lists everything that may have been written, so the mod can still be removed.
+    /// </summary>
+    public bool Incomplete { get; init; }
+
     /// <summary>Installed files, relative to the SPT root.</summary>
     public required IReadOnlyList<string> Files { get; init; }
 

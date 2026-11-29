@@ -7,5 +7,9 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="SharpCompress" Version="1.0.0" />
+    <!-- Native 7-Zip engine. Its build step (copying x64/x86 7z.dll next to the exe) is skipped;
+         the dll is embedded instead so the single-file exe carries it (see NativeSevenZip). -->
+    <PackageReference Include="SevenZipExtractor" Version="1.0.19" GeneratePathProperty="true" ExcludeAssets="build" />
+    <EmbeddedResource Include="$(PkgSevenZipExtractor)/build/x64/7z.dll" LogicalName="7z.dll" Visible="false" />
   </ItemGroup>
 </Project>

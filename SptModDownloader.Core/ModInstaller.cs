@@ -1,5 +1,5 @@
+using SevenZipExtractor;
 using SharpCompress.Archives;
-using SharpCompress.Common;
 
 namespace SptModDownloader.Core;
 
@@ -11,12 +11,19 @@ namespace SptModDownloader.Core;
 /// <item><c>SPT_Runtime/user/...</c>, <c>SPT/user/...</c> and <c>user/...</c> go to the install's server folder.</item>
 /// </list>
 /// Files outside those folders (readmes, source code) are skipped. Archives with nothing to map
-/// are left for manual install.
+/// are left for manual install. Extraction uses 7-Zip's native library; the managed SharpCompress
+/// reader is only a fallback for archives 7z.dll cannot open.
 /// </summary>
 public static class ModInstaller
 {
     private static readonly string[] RootAnchors = ["BepInEx", "EscapeFromTarkov_Data"];
     private static readonly string[] ServerPrefixes = ["SPT_Runtime", "SPT"];
+
+    /// <param name="EntryKey">Path inside the archive.</param>
+    /// <param name="Target">Destination relative to the SPT root.</param>
+    public sealed record PlannedFile(string EntryKey, string Target, long Size);
+
+    public sealed record InstallPlan(IReadOnlyList<PlannedFile> Files, IReadOnlyList<string> Skipped);
 
     public sealed record InstallResult(int Installed, IReadOnlyList<string> Skipped, IReadOnlyList<string> Files);
 
@@ -48,76 +55,121 @@ public static class ModInstaller
         return null;
     }
 
-    public static InstallResult Install(string archivePath, SptInstall spt, CancellationToken ct = default)
+    /// <summary>Reads the archive's file list (headers only, fast) and works out where each file goes.</summary>
+    public static InstallPlan Plan(string archivePath, SptInstall spt)
     {
-        var root = spt.Root.EndsWith(Path.DirectorySeparatorChar) ? spt.Root : spt.Root + Path.DirectorySeparatorChar;
+        IEnumerable<(string Key, long Size)> entries;
+        try
+        {
+            using var archive = new ArchiveFile(archivePath, NativeSevenZip.LibraryPath);
+            entries = archive.Entries.Where(e => !e.IsFolder).Select(e => (e.FileName, (long)e.Size)).ToList();
+        }
+        catch (SevenZipException)
+        {
+            using var archive = ArchiveFactory.Open(archivePath);
+            entries = archive.Entries.Where(e => !e.IsDirectory && e.Key is not null).Select(e => (e.Key!, e.Size)).ToList();
+        }
+
+        var root = RootWithSeparator(spt);
+        var files = new List<PlannedFile>();
         var skipped = new List<string>();
-        var files = new List<string>();
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, size) in entries)
+        {
+            var target = MapPath(key, spt);
+            if (target is null ||
+                !Path.GetFullPath(Path.Combine(root, target)).StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            {
+                // Not part of the mod, or a path traversal ("../") that would escape the SPT folder.
+                skipped.Add(key);
+                continue;
+            }
 
-        using var archive = ArchiveFactory.Open(archivePath);
+            if (targets.Add(target))
+            {
+                files.Add(new PlannedFile(key, target, size));
+            }
+        }
 
-        // Check the mapping before writing anything, so an unrecognised archive leaves the install untouched.
-        var plan = archive.Entries
-            .Where(e => !e.IsDirectory && e.Key is not null)
-            .Select(e => (e.Key!, Target: MapPath(e.Key!, spt)))
-            .ToList();
-        if (plan.All(p => p.Target is null))
+        return new InstallPlan(files, skipped);
+    }
+
+    /// <summary>Extracts the files in <paramref name="plan"/>; reports the number of files written so far.</summary>
+    public static InstallResult Install(string archivePath, SptInstall spt, InstallPlan plan, IProgress<int>? progress, CancellationToken ct)
+    {
+        if (plan.Files.Count == 0)
         {
             throw new ManualInstallException("No BepInEx or SPT user folder found in the archive; install it by hand.");
         }
 
-        if (archive.IsSolid || archive.Type == ArchiveType.SevenZip)
+        var root = RootWithSeparator(spt);
+        var byKey = plan.Files
+            .GroupBy(f => Normalise(f.EntryKey), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var done = 0;
+
+        string? TargetFor(string key)
         {
-            // Sequential reader: random access into solid 7z archives decompresses from the start every time.
+            if (ct.IsCancellationRequested || !byKey.TryGetValue(Normalise(key), out var file))
+            {
+                return null;
+            }
+
+            var full = Path.Combine(root, file.Target);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            progress?.Report(++done);
+            return full;
+        }
+
+        try
+        {
+            using var archive = new ArchiveFile(archivePath, NativeSevenZip.LibraryPath);
+            // Single pass over the archive; returning null skips an entry. Cancellation is a flag rather than
+            // an exception, because throwing through the native callback is not safe.
+            archive.Extract(e => e.IsFolder ? null : TargetFor(e.FileName));
+        }
+        catch (SevenZipException)
+        {
+            done = 0;
+            ExtractManaged(archivePath, TargetFor);
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return new InstallResult(plan.Files.Count, plan.Skipped, plan.Files.Select(f => f.Target).ToList());
+    }
+
+    private static void ExtractManaged(string archivePath, Func<string, string?> targetFor)
+    {
+        using var archive = ArchiveFactory.Open(archivePath);
+        if (archive.IsSolid || archive.Type == SharpCompress.Common.ArchiveType.SevenZip)
+        {
             using var reader = archive.ExtractAllEntries();
             while (reader.MoveToNextEntry())
             {
-                ct.ThrowIfCancellationRequested();
-                Extract(reader.Entry, s => reader.WriteEntryTo(s));
+                if (!reader.Entry.IsDirectory && reader.Entry.Key is { } key && targetFor(key) is { } target)
+                {
+                    using var output = File.Create(target);
+                    reader.WriteEntryTo(output);
+                }
             }
         }
         else
         {
             foreach (var entry in archive.Entries)
             {
-                ct.ThrowIfCancellationRequested();
-                Extract(entry, s => entry.WriteTo(s));
+                if (!entry.IsDirectory && entry.Key is { } key && targetFor(key) is { } target)
+                {
+                    using var output = File.Create(target);
+                    entry.WriteTo(output);
+                }
             }
-        }
-
-        return new InstallResult(files.Count, skipped, files);
-
-        void Extract(IEntry entry, Action<Stream> write)
-        {
-            if (entry.IsDirectory || entry.Key is null)
-            {
-                return;
-            }
-
-            var relative = MapPath(entry.Key, spt);
-            if (relative is null)
-            {
-                skipped.Add(entry.Key);
-                return;
-            }
-
-            var target = Path.GetFullPath(Path.Combine(root, relative));
-            if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            {
-                // Path traversal ("../") in the archive: never write outside the SPT folder.
-                skipped.Add(entry.Key);
-                return;
-            }
-
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            using (var output = File.Create(target))
-            {
-                write(output);
-            }
-
-            files.Add(Path.GetRelativePath(spt.Root, target));
         }
     }
+
+    private static string Normalise(string key) => key.Replace('\\', '/').TrimStart('/');
+
+    private static string RootWithSeparator(SptInstall spt) =>
+        spt.Root.EndsWith(Path.DirectorySeparatorChar) ? spt.Root : spt.Root + Path.DirectorySeparatorChar;
 }
 
 public sealed class ManualInstallException(string message) : Exception(message);

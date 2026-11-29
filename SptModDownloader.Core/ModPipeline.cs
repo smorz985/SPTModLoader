@@ -36,13 +36,20 @@ public sealed class ModPipeline(ModDownloader downloader)
     public static async Task InstallAsync(ModEntry entry, SptInstall spt, CancellationToken ct)
     {
         entry.Status = ModStatus.Installing;
+        entry.Progress = 0;
         try
         {
             var archive = entry.ArchivePath!;
-            var previous = ModRegistry.Find(spt, entry.Kind, entry.Id);
-            var result = await Task.Run(() => ModInstaller.Install(archive, spt, ct), ct).ConfigureAwait(false);
+            var plan = await Task.Run(() => ModInstaller.Plan(archive, spt), ct).ConfigureAwait(false);
+            if (plan.Files.Count == 0)
+            {
+                throw new ManualInstallException("No BepInEx or SPT user folder found in the archive; install it by hand.");
+            }
 
-            var manifest = new InstalledMod
+            var previous = ModRegistry.Find(spt, entry.Kind, entry.Id);
+            var planned = plan.Files.Select(f => f.Target).ToList();
+
+            InstalledMod Manifest(IReadOnlyList<string> files, bool incomplete) => new()
             {
                 Kind = entry.Kind,
                 Id = entry.Id,
@@ -52,9 +59,32 @@ public sealed class ModPipeline(ModDownloader downloader)
                 PageUrl = entry.PageUrl,
                 Archive = Path.GetFileName(archive),
                 InstalledAt = DateTimeOffset.Now,
-                Files = result.Files,
+                Files = files,
+                Incomplete = incomplete,
             };
-            ModRegistry.Save(spt, manifest);
+
+            // Record what is about to be written before writing it, so an interrupted install
+            // (app closed, crash) can still be uninstalled or repaired. Includes the old version's
+            // files so an interrupted update can be fully removed too.
+            ModRegistry.Save(spt, Manifest(
+                [.. planned.Union(previous?.Files ?? [], StringComparer.OrdinalIgnoreCase)], incomplete: true));
+
+            var total = plan.Files.Count;
+            var lastPercent = -1;
+            var progress = new InlineProgress(done =>
+            {
+                // Called on the extraction thread; ModEntry marshals the change to the UI.
+                var percent = done * 100 / total;
+                if (percent != lastPercent)
+                {
+                    lastPercent = percent;
+                    entry.Progress = percent / 100.0;
+                    entry.Message = $"Installing {done}/{total} files";
+                }
+            });
+            var result = await Task.Run(() => ModInstaller.Install(archive, spt, plan, progress, ct), ct).ConfigureAwait(false);
+
+            ModRegistry.Save(spt, Manifest(result.Files, incomplete: false));
 
             // Updating: remove files the old version installed that the new one no longer ships.
             var removed = 0;
@@ -65,6 +95,7 @@ public sealed class ModPipeline(ModDownloader downloader)
             }
 
             entry.InstalledVersion = entry.Version;
+            entry.Progress = 1;
             entry.Status = ModStatus.Installed;
             entry.Message = $"{result.Installed} files installed" +
                 (result.Skipped.Count > 0 ? $", {result.Skipped.Count} extra files ignored (readme/source)" : "") +
@@ -78,12 +109,17 @@ public sealed class ModPipeline(ModDownloader downloader)
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             entry.Status = ModStatus.Cancelled;
-            entry.Message = "Install interrupted; files may be partly copied. Run install again.";
+            entry.Message = "Install interrupted; files may be partly copied. Install again to finish it.";
         }
         catch (Exception ex)
         {
             entry.Status = ModStatus.Failed;
             entry.Message = $"Install failed: {ex.Message}";
         }
+    }
+
+    private sealed class InlineProgress(Action<int> report) : IProgress<int>
+    {
+        public void Report(int value) => report(value);
     }
 }

@@ -4,6 +4,8 @@ using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using SptModDownloader.Core;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.Storage.Pickers;
 
 namespace SptModDownloader;
@@ -136,6 +138,13 @@ public sealed partial class MainWindow : Window
 
         _all.Clear();
         _all.AddRange(list.Entries);
+        var cache = CacheBox.Text.Trim();
+        if (_spt is not null && cache.Length > 0)
+        {
+            // Archives added by hand earlier, so they can be checked and reinstalled too.
+            _all.AddRange(LocalArchive.FromManifests(ModRegistry.LoadAll(_spt), cache));
+        }
+
         foreach (var entry in _all)
         {
             entry.PropertyChanged += OnEntryChanged;
@@ -160,6 +169,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        await CheckEntriesAsync(_all, online);
+    }
+
+    /// <summary>Checks <paramref name="entries"/>; the summary line is only written when they are the whole list.</summary>
+    private async Task CheckEntriesAsync(IReadOnlyList<ModEntry> entries, bool online)
+    {
+        var cache = CacheBox.Text.Trim();
         if (OtherInstanceRunning())
         {
             StatusText.Text = OtherInstanceMessage;
@@ -171,13 +187,19 @@ public sealed partial class MainWindow : Window
         StatusText.Text = online ? "Checking downloads and installed files (looking up unmatched archives online)…" : "Checking installed files…";
         try
         {
-            await ModStatusChecker.CheckAsync(_all, cache, _spt, online ? _downloader : null, _list?.TargetSptVersion, _cts.Token);
+            await ModStatusChecker.CheckAsync(entries, cache, _spt!, online ? _downloader : null, _list?.TargetSptVersion, _cts.Token);
             await Task.Yield();
+            if (entries != _all)
+            {
+                return;
+            }
 
             int Count(ModStatus s) => _all.Count(x => x.Status == s);
             var mods = _all.Count(x => x.Kind == ModKind.Mod);
+            var addons = _all.Count(x => x.Kind == ModKind.Addon);
+            var local = _all.Count - mods - addons;
             StatusText.Text =
-                $"{_list?.Name}: {mods} mods, {_all.Count - mods} addons. " +
+                $"{_list?.Name}: {mods} mods, {addons} addons{(local > 0 ? $", {local} local archives" : "")}. " +
                 $"Installed {Count(ModStatus.Installed)}, update available {Count(ModStatus.Outdated)}, partial {Count(ModStatus.Partial)}, " +
                 $"downloaded but not installed {Count(ModStatus.Downloaded)}, not downloaded {Count(ModStatus.Pending)}" +
                 (Count(ModStatus.Manual) + Count(ModStatus.Failed) > 0 ? $", needs attention {Count(ModStatus.Manual) + Count(ModStatus.Failed)}" : "") +
@@ -507,12 +529,156 @@ public sealed partial class MainWindow : Window
                           (failed.Count > 0 ? $". Could not remove (is SPT running?): {string.Join("; ", failed)}" : ".");
     }
 
+    // ---------- Local archives (drag and drop / Add archives) ----------
+
+    private void OnArchiveDragOver(object sender, DragEventArgs e)
+    {
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            e.DragUIOverride.Caption = "Install mod archives";
+        }
+    }
+
+    private async void OnArchiveDrop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        var deferral = e.GetDeferral();
+        List<string> paths;
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            paths = [.. items.OfType<StorageFile>().Select(f => f.Path)];
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+
+        await AddArchivesAsync(paths);
+    }
+
+    private async void OnAddArchivesClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+        foreach (var ext in new[] { ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz" })
+        {
+            picker.FileTypeFilter.Add(ext);
+        }
+
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        var files = await picker.PickMultipleFilesAsync();
+        await AddArchivesAsync([.. files.Select(f => f.Path)]);
+    }
+
+    /// <summary>
+    /// Copies the archives into the cache and puts them at the top of the list (an archive that is a
+    /// list mod's download becomes that row), checks them against the SPT folder, then offers to install.
+    /// </summary>
+    private async Task AddArchivesAsync(List<string> paths)
+    {
+        var archives = paths.Where(LocalArchive.IsArchive).ToList();
+        if (archives.Count == 0)
+        {
+            StatusText.Text = paths.Count == 0 ? StatusText.Text : "Only .zip, .7z, .rar and .tar archives can be installed.";
+            return;
+        }
+
+        var cache = CacheBox.Text.Trim();
+        if (_spt is null || cache.Length == 0)
+        {
+            StatusText.Text = _spt is null ? "Choose a valid SPT folder first." : "Choose a download cache folder first.";
+            return;
+        }
+
+        if (_cts is not null)
+        {
+            StatusText.Text = "Wait for the current download or install to finish first.";
+            return;
+        }
+
+        Tabs.SelectedItem = InstallTab;
+        SearchBox.Text = "";
+        StatusText.Text = $"Copying {archives.Count} archives into {cache}…";
+
+        var added = new List<ModEntry>();
+        var errors = new List<string>();
+        foreach (var path in archives)
+        {
+            try
+            {
+                var fileName = Path.GetFileName(path);
+                var listRow = _all.FirstOrDefault(x => x.Kind != ModKind.Local &&
+                    string.Equals(Path.GetFileName(CacheStore.FindArchive(cache, x)), fileName, StringComparison.OrdinalIgnoreCase));
+                if (listRow is not null)
+                {
+                    added.Add(listRow);
+                    continue;
+                }
+
+                var entry = await Task.Run(() => LocalArchive.Import(path, cache));
+                var old = _all.FindIndex(x => x.Kind == ModKind.Local && x.Id == entry.Id);
+                if (old >= 0)
+                {
+                    _all[old].PropertyChanged -= OnEntryChanged;
+                    _all.RemoveAt(old);
+                }
+
+                entry.PropertyChanged += OnEntryChanged;
+                _all.Insert(0, entry);
+                added.Add(entry);
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{Path.GetFileName(path)}: {ex.Message}");
+            }
+        }
+
+        ApplyFilter();
+        MarkInstalledVersions();
+        if (added.Count == 0)
+        {
+            StatusText.Text = $"Could not add: {string.Join("; ", errors)}";
+            return;
+        }
+
+        await CheckEntriesAsync(added, online: false);
+        foreach (var entry in added)
+        {
+            // Dropping an archive means "install this", even when it looks complete already.
+            entry.IsSelected = entry.Status is not (ModStatus.Manual or ModStatus.Failed);
+        }
+
+        UpdateSelectedText();
+        var ready = added.Where(x => x.IsSelected).ToList();
+        var notes = added.Where(x => !x.IsSelected).Select(x => $"{x.Name}: {x.Message}").Concat(errors).ToList();
+        var notInstallable = notes.Count > 0 ? $" Not installable: {string.Join("; ", notes)}" : "";
+        if (ready.Count == 0)
+        {
+            StatusText.Text = notInstallable.Trim();
+            return;
+        }
+
+        await RunAsync(ready, confirm: true);
+        StatusText.Text += notInstallable;
+    }
+
     // ---------- Helpers ----------
 
     private void OnOpenEntryClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: ModEntry entry })
         {
+            if (entry.Kind == ModKind.Local && entry.ArchivePath is not null)
+            {
+                Process.Start("explorer.exe", $"/select,\"{entry.ArchivePath}\"");
+                return;
+            }
+
             Open(entry.ManualUrl ?? entry.PageUrl);
         }
     }

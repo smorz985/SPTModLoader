@@ -11,7 +11,7 @@ public sealed class InstalledModItem(InstalledMod mod) : INotifyPropertyChanged
     public InstalledMod Mod { get; } = mod;
     public string Name => Mod.Name;
     public string Version => Mod.Version ?? "";
-    public string KindLabel => Mod.Kind == ModKind.Mod ? "Mod" : "Addon";
+    public string KindLabel => Mod.Kind.ToString();
     public string Details => Mod.Incomplete
         ? $"INCOMPLETE install (interrupted) · up to {Mod.Files.Count} files · started {Mod.InstalledAt.LocalDateTime:g} · reinstall or uninstall it"
         : $"{Mod.Files.Count} files · installed {Mod.InstalledAt.LocalDateTime:g}";

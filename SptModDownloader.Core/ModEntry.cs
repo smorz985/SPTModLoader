@@ -3,7 +3,8 @@ using System.Runtime.CompilerServices;
 
 namespace SptModDownloader.Core;
 
-public enum ModKind { Mod, Addon }
+/// <summary>Local: an archive the user dropped in, not from sp-mod.com.</summary>
+public enum ModKind { Mod, Addon, Local }
 
 public enum ModStatus { Pending, Downloading, Downloaded, Installing, Installed, Partial, Outdated, Manual, Failed, Cancelled }
 
@@ -32,8 +33,16 @@ public sealed class ModEntry : INotifyPropertyChanged
     public string? Version { get; set; }
     public string? SptVersion { get; init; }
 
-    public string KindLabel => Kind == ModKind.Mod ? "Mod" : "Addon";
-    public string PageUrl => $"https://sp-mod.com/{(Kind == ModKind.Mod ? "mod" : "addon")}/{Id}/{Slug}";
+    private readonly string? _pageUrl;
+
+    public string KindLabel => Kind.ToString();
+
+    /// <summary>The sp-mod.com page, or for a local archive the folder it is kept in.</summary>
+    public string PageUrl
+    {
+        get => _pageUrl ?? $"https://sp-mod.com/{(Kind == ModKind.Addon ? "addon" : "mod")}/{Id}/{Slug}";
+        init => _pageUrl = value;
+    }
 
     public bool IsSelected { get => _isSelected; set => Set(ref _isSelected, value); }
 

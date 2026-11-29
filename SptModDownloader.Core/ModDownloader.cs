@@ -54,6 +54,16 @@ public sealed class ModDownloader(HttpClient http)
     /// <param name="downloadIfMissing">False: only find out which cached archive belongs to the entry (headers only).</param>
     public async Task DownloadAsync(ModEntry entry, string outputDir, string? sptVersion, CancellationToken ct, bool downloadIfMissing = true)
     {
+        if (entry.Kind == ModKind.Local)
+        {
+            // Nothing to download: the user supplied the archive.
+            var ok = entry.ArchivePath is not null && File.Exists(entry.ArchivePath);
+            entry.Status = ok ? ModStatus.Downloaded : ModStatus.Failed;
+            entry.Progress = ok ? 1 : 0;
+            entry.Message = ok ? "Local archive" : $"Archive not found: {entry.ArchivePath}";
+            return;
+        }
+
         entry.Status = ModStatus.Downloading;
         entry.Progress = 0;
         entry.Message = "";

@@ -11,7 +11,8 @@
         <MicaBackdrop />
     </Window.SystemBackdrop>
 
-    <Grid Padding="16" RowSpacing="12">
+    <Grid Padding="16" RowSpacing="12" AllowDrop="True" Background="Transparent"
+          DragOver="OnArchiveDragOver" Drop="OnArchiveDrop">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -60,6 +61,8 @@
                          Text="https://sp-mod.com/list/134107/fika-coop-w-fwends" />
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Bottom">
                     <Button x:Name="LoadButton" Content="Load list" Style="{StaticResource AccentButtonStyle}" Click="OnLoadClick" />
+                    <Button x:Name="AddArchiveButton" Content="Add archives…" Click="OnAddArchivesClick"
+                            ToolTipService.ToolTip="Install mod archives you already have (.zip, .7z, .rar). You can also drag them onto the window." />
                     <Button x:Name="CheckButton" Content="Check status" Click="OnCheckClick"
                             ToolTipService.ToolTip="Match downloaded archives to the list and compare them with the files in the SPT folder. Ticks unfinished mods." />
                 </StackPanel>
@@ -194,6 +197,6 @@
         </Grid>
 
         <TextBlock x:Name="StatusText" Grid.Row="4" TextWrapping="Wrap" IsTextSelectionEnabled="True"
-                   Text="Pick your SPT folder, load a list, tick the mods you want, then Download &amp; install." />
+                   Text="Pick your SPT folder, load a list, tick the mods you want, then Download &amp; install. Or drag mod archives (.zip, .7z) onto the window." />
     </Grid>
 </Window>

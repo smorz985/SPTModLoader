@@ -39,6 +39,7 @@
         <SelectorBar x:Name="Tabs" Grid.Row="2" SelectionChanged="OnTabChanged">
             <SelectorBarItem x:Name="InstallTab" Text="Install from list" IsSelected="True" />
             <SelectorBarItem x:Name="InstalledTab" Text="Installed" />
+            <SelectorBarItem x:Name="ScanTab" Text="Scan folders" />
         </SelectorBar>
 
         <!-- ===== Install from list ===== -->
@@ -190,6 +191,69 @@
                                 <TextBlock Text="{x:Bind Details}" Opacity="0.6" Style="{StaticResource CaptionTextBlockStyle}" />
                             </StackPanel>
                             <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind Version}" />
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+
+        <!-- ===== Scan folders ===== -->
+        <Grid x:Name="ScanPage" Grid.Row="3" RowSpacing="12" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="ScanButton" Content="Scan" Style="{StaticResource AccentButtonStyle}" Click="OnScanClick"
+                        ToolTipService.ToolTip="Look at every client plugin and server mod folder and work out which mod and version it is. Changes nothing." />
+                <CheckBox x:Name="HideVerifiedBox" Content="Hide verified" Click="OnScanFilterClick" />
+                <Button Content="Copy report" Click="OnCopyScanClick" />
+            </StackPanel>
+            <TextBlock x:Name="ScanSummary" Grid.Row="1" TextWrapping="Wrap" Opacity="0.8" IsTextSelectionEnabled="True"
+                       Text="Scan reads BepInEx\plugins and user\mods. Verified: files match the downloaded archive byte for byte in size. Tracked: installed by this app. Identified: the dll's own GUID or name matches a list mod. Name only: just the folder name resembles one." />
+
+            <Grid Grid.Row="2" Padding="12,0" ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="56" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="280" />
+                    <ColumnDefinition Width="110" />
+                    <ColumnDefinition Width="100" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="Side" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="1" Text="On disk" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="2" Text="Mod" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="3" Text="Version on disk" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="4" Text="Certainty" Style="{StaticResource CaptionTextBlockStyle}" />
+            </Grid>
+
+            <ListView x:Name="ScanView" Grid.Row="3" SelectionMode="None">
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="core:ScannedItem">
+                        <Grid ColumnSpacing="12" Padding="0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="56" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="280" />
+                                <ColumnDefinition Width="110" />
+                                <ColumnDefinition Width="100" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock VerticalAlignment="Center" Text="{x:Bind SideLabel}" Opacity="0.7" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind ItemLabel}" TextTrimming="CharacterEllipsis" IsTextSelectionEnabled="True" />
+                                <TextBlock Text="{x:Bind Evidence}" Opacity="0.6" Style="{StaticResource CaptionTextBlockStyle}"
+                                           TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{x:Bind DisplayName}" TextWrapping="Wrap" />
+                            <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind DiskVersionLabel}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{x:Bind VersionNote}" Opacity="0.8" Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind ConfidenceLabel}" />
                         </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>

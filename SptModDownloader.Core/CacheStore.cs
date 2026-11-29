@@ -104,4 +104,5 @@ public sealed record SavedList(string Url, string Name, string? TargetSptVersion
 [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(Dictionary<string, CachedArchive>))]
 [JsonSerializable(typeof(SavedList))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal sealed partial class CacheJson : JsonSerializerContext;

@@ -391,8 +391,10 @@ public sealed partial class MainWindow : Window
     private void OnTabChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
         var installed = sender.SelectedItem == InstalledTab;
-        InstallPage.Visibility = installed ? Visibility.Collapsed : Visibility.Visible;
+        var scan = sender.SelectedItem == ScanTab;
+        InstallPage.Visibility = installed || scan ? Visibility.Collapsed : Visibility.Visible;
         InstalledPage.Visibility = installed ? Visibility.Visible : Visibility.Collapsed;
+        ScanPage.Visibility = scan ? Visibility.Visible : Visibility.Collapsed;
         if (installed)
         {
             RefreshInstalled();
@@ -527,6 +529,89 @@ public sealed partial class MainWindow : Window
         StatusText.Text = $"Uninstalled {removed} of {targets.Count} mods, {files} files deleted" +
                           (kept > 0 ? $", {kept} shared files kept for other mods" : "") +
                           (failed.Count > 0 ? $". Could not remove (is SPT running?): {string.Join("; ", failed)}" : ".");
+    }
+
+    // ---------- Scan folders ----------
+
+    private ScanReport? _scan;
+
+    private async void OnScanClick(object sender, RoutedEventArgs e)
+    {
+        var spt = _spt;
+        if (spt is null)
+        {
+            ScanSummary.Text = "Choose a valid SPT folder first.";
+            return;
+        }
+
+        ScanButton.IsEnabled = false;
+        ScanSummary.Text = "Scanning…";
+        try
+        {
+            var cache = CacheBox.Text.Trim() is { Length: > 0 } c ? c : null;
+            var list = _all.ToList();
+            // GUIDs come from sp-mod.com once (two small API calls for ~100 mods), then from the cache.
+            var guids = await ModGuidLookup.GetAsync(_http, list, cache, CancellationToken.None);
+            _scan = await Task.Run(() => ModScanner.Scan(spt, list, cache, guids));
+            ShowScan();
+        }
+        catch (Exception ex)
+        {
+            ScanSummary.Text = $"Scan failed: {ex.Message}";
+        }
+        finally
+        {
+            ScanButton.IsEnabled = true;
+        }
+    }
+
+    private void OnScanFilterClick(object sender, RoutedEventArgs e) => ShowScan();
+
+    private void ShowScan()
+    {
+        if (_scan is not { } scan)
+        {
+            return;
+        }
+
+        var hide = HideVerifiedBox.IsChecked == true;
+        ScanView.ItemsSource = scan.Items
+            .Where(i => !hide || i.Confidence != ScanConfidence.Verified || i.VersionDiffers)
+            // Things that need a look first, then version mismatches.
+            .OrderByDescending(i => i.Confidence)
+            .ThenByDescending(i => i.VersionDiffers)
+            .ThenBy(i => i.Side)
+            .ThenBy(i => i.Item, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var items = scan.Items.Where(i => i.Confidence != ScanConfidence.Missing && !i.Embedded).ToList();
+        int N(ScanConfidence c) => scan.Count(c);
+        var differs = scan.Items.Count(i => i.VersionDiffers);
+        ScanSummary.Text =
+            $"{items.Count(i => i.Side == ScanSide.Client)} client plugins, {items.Count(i => i.Side == ScanSide.Server)} server mods on disk. " +
+            $"Verified {N(ScanConfidence.Verified)}, tracked {N(ScanConfidence.Tracked)}, identified from dll {N(ScanConfidence.Identified)}, " +
+            $"name only {N(ScanConfidence.Likely)}, not on the list {N(ScanConfidence.Unlisted)}, unknown {N(ScanConfidence.Unknown)}. " +
+            $"List mods not installed: {N(ScanConfidence.Missing)}." +
+            (differs > 0 ? $" Version differs from the list: {differs}." : "");
+    }
+
+    private void OnCopyScanClick(object sender, RoutedEventArgs e)
+    {
+        if (_scan is null)
+        {
+            return;
+        }
+
+        var text = new System.Text.StringBuilder(ScanSummary.Text).AppendLine().AppendLine();
+        foreach (var i in _scan.Items.OrderBy(i => i.Confidence).ThenBy(i => i.Side).ThenBy(i => i.Item, StringComparer.OrdinalIgnoreCase))
+        {
+            text.AppendLine($"{i.ConfidenceLabel}\t{i.SideLabel}\t{i.ItemLabel}\t{i.DisplayName}\t{i.DiskVersionLabel}\t{i.VersionNote}\t{i.Evidence}");
+        }
+
+        var package = new DataPackage();
+        package.SetText(text.ToString());
+        Clipboard.SetContent(package);
+        ScanSummary.Text += " Report copied.";
     }
 
     // ---------- Local archives (drag and drop / Add archives) ----------

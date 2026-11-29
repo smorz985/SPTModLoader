@@ -16,6 +16,7 @@ public sealed partial class MainWindow : Window
 
     private readonly List<ModEntry> _all = [];
     private readonly ObservableCollection<ModEntry> _visible = [];
+    private readonly ObservableCollection<InstalledModItem> _installed = [];
     private ModList? _list;
     private SptInstall? _spt;
     private CancellationTokenSource? _cts;
@@ -25,6 +26,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1250, 900));
         ModsView.ItemsSource = _visible;
+        InstalledView.ItemsSource = _installed;
 
         _http = ModDownloader.CreateHttpClient(wait => DispatcherQueue.TryEnqueue(() =>
             StatusText.Text = $"sp-mod.com rate limit hit; pausing {wait.TotalSeconds:0}s before continuing…"));
@@ -46,6 +48,7 @@ public sealed partial class MainWindow : Window
         SptInfo.Text = _spt is null
             ? (string.IsNullOrWhiteSpace(SptBox.Text) ? "Choose your SPT folder." : error)
             : $"SPT found. Client mods go to BepInEx\\plugins, server mods to {Path.Combine(_spt.ServerRelative, "user", "mods")}.";
+        RefreshInstalled();
         UpdateButtons();
     }
 
@@ -95,6 +98,7 @@ public sealed partial class MainWindow : Window
                 entry.PropertyChanged += OnEntryChanged;
             }
 
+            MarkInstalledVersions();
             ApplyFilter();
             UpdateSelectedText();
 
@@ -223,7 +227,8 @@ public sealed partial class MainWindow : Window
         var manual = targets.Any(x => x.Status == ModStatus.Manual)
             ? " Manual items need a browser download or a hand install; see their row."
             : "";
-        StatusText.Text = $"{counts}.{manual} File lists are in {Path.Combine(_spt.Root, ModPipeline.ManifestFolder)}.";
+        StatusText.Text = $"{counts}.{manual} Installed mods can be removed from the Installed tab.";
+        RefreshInstalled();
         UpdateButtons();
     }
 
@@ -259,6 +264,143 @@ public sealed partial class MainWindow : Window
         var ready = idle && _spt is not null && _all.Any(x => x.IsSelected);
         InstallButton.IsEnabled = ready;
         RetryButton.IsEnabled = ready && _all.Any(x => x.Status is ModStatus.Failed or ModStatus.Cancelled);
+    }
+
+    // ---------- Installed tab ----------
+
+    private void OnTabChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    {
+        var installed = sender.SelectedItem == InstalledTab;
+        InstallPage.Visibility = installed ? Visibility.Collapsed : Visibility.Visible;
+        InstalledPage.Visibility = installed ? Visibility.Visible : Visibility.Collapsed;
+        if (installed)
+        {
+            RefreshInstalled();
+        }
+    }
+
+    private void OnRefreshInstalledClick(object sender, RoutedEventArgs e) => RefreshInstalled();
+
+    private void RefreshInstalled()
+    {
+        _installed.Clear();
+        if (_spt is not null)
+        {
+            foreach (var mod in ModRegistry.LoadAll(_spt))
+            {
+                _installed.Add(new InstalledModItem(mod));
+            }
+        }
+
+        InstalledCountText.Text = _spt is null
+            ? "Choose your SPT folder."
+            : $"{_installed.Count} mods installed by this app";
+        MarkInstalledVersions();
+    }
+
+    /// <summary>Shows on the list rows which mods are already installed, and at which version.</summary>
+    private void MarkInstalledVersions()
+    {
+        var installed = _spt is null ? [] : ModRegistry.LoadAll(_spt);
+        foreach (var entry in _all)
+        {
+            entry.InstalledVersion = installed.FirstOrDefault(m => m.Kind == entry.Kind && m.Id == entry.Id)?.Version;
+        }
+    }
+
+    private void OnSelectAllInstalledClick(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in _installed)
+        {
+            item.IsSelected = true;
+        }
+    }
+
+    private void OnSelectNoneInstalledClick(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in _installed)
+        {
+            item.IsSelected = false;
+        }
+    }
+
+    private async void OnUninstallClick(object sender, RoutedEventArgs e)
+    {
+        var spt = _spt;
+        var targets = _installed.Where(x => x.IsSelected).Select(x => x.Mod).ToList();
+        if (spt is null || targets.Count == 0)
+        {
+            StatusText.Text = spt is null ? "Choose a valid SPT folder first." : "Tick the mods to uninstall.";
+            return;
+        }
+
+        if (_cts is not null)
+        {
+            StatusText.Text = "Wait for the current install to finish first.";
+            return;
+        }
+
+        var names = string.Join(Environment.NewLine, targets.Take(15).Select(m => $"• {m.Name} {m.Version}")) +
+                    (targets.Count > 15 ? $"{Environment.NewLine}…and {targets.Count - 15} more" : "");
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Content.XamlRoot,
+            Title = $"Uninstall {targets.Count} mods?",
+            Content = new ScrollViewer
+            {
+                MaxHeight = 400,
+                Content = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    Text = names + Environment.NewLine + Environment.NewLine +
+                           "The files these mods installed are deleted, except files another installed mod also uses. " +
+                           "Settings and data the mods created later (configs, caches) are left in place. " +
+                           "Close the SPT server and game first.",
+                },
+            },
+            PrimaryButtonText = "Uninstall",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        UninstallButton.IsEnabled = false;
+        StatusText.Text = $"Uninstalling {targets.Count} mods…";
+        int removed = 0, files = 0, kept = 0;
+        var failed = new List<string>();
+        try
+        {
+            foreach (var mod in targets)
+            {
+                var result = await Task.Run(() => ModRegistry.Uninstall(spt, mod));
+                files += result.Deleted;
+                kept += result.KeptShared.Count;
+                if (result.Failed.Count == 0)
+                {
+                    removed++;
+                }
+                else
+                {
+                    failed.Add($"{mod.Name}: {result.Failed[0]}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failed.Add(ex.Message);
+        }
+        finally
+        {
+            UninstallButton.IsEnabled = true;
+            RefreshInstalled();
+        }
+
+        StatusText.Text = $"Uninstalled {removed} of {targets.Count} mods, {files} files deleted" +
+                          (kept > 0 ? $", {kept} shared files kept for other mods" : "") +
+                          (failed.Count > 0 ? $". Could not remove (is SPT running?): {string.Join("; ", failed)}" : ".");
     }
 
     // ---------- Helpers ----------

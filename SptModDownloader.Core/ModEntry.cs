@@ -23,6 +23,7 @@ public sealed class ModEntry : INotifyPropertyChanged
     private string _message = "";
     private string? _fileName;
     private string? _manualUrl;
+    private string? _installedVersion;
 
     public required ModKind Kind { get; init; }
     public required int Id { get; init; }
@@ -69,6 +70,23 @@ public sealed class ModEntry : INotifyPropertyChanged
     public string Message { get => _message; set => Set(ref _message, value); }
 
     public string? FileName { get => _fileName; set => Set(ref _fileName, value); }
+
+    /// <summary>Version currently installed in the SPT folder (from its manifest), or null.</summary>
+    public string? InstalledVersion
+    {
+        get => _installedVersion;
+        set
+        {
+            if (Set(ref _installedVersion, value))
+            {
+                Raise(nameof(InstalledLabel));
+            }
+        }
+    }
+
+    public string InstalledLabel => _installedVersion is null
+        ? ""
+        : _installedVersion == Version ? "installed" : $"installed {_installedVersion}";
 
     /// <summary>Local path of the downloaded archive.</summary>
     public string? ArchivePath { get; set; }

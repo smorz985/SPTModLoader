@@ -7,9 +7,6 @@ namespace SptModDownloader.Core;
 /// </summary>
 public sealed class ModPipeline(ModDownloader downloader)
 {
-    /// <summary>Folder inside the SPT root holding one file list per installed mod.</summary>
-    public const string ManifestFolder = "SptModDownloader.installed";
-
     public async Task RunAsync(
         IReadOnlyList<ModEntry> entries,
         string cacheDir,
@@ -42,13 +39,36 @@ public sealed class ModPipeline(ModDownloader downloader)
         try
         {
             var archive = entry.ArchivePath!;
+            var previous = ModRegistry.Find(spt, entry.Kind, entry.Id);
             var result = await Task.Run(() => ModInstaller.Install(archive, spt, ct), ct).ConfigureAwait(false);
-            await WriteManifestAsync(entry, spt, result, ct).ConfigureAwait(false);
 
+            var manifest = new InstalledMod
+            {
+                Kind = entry.Kind,
+                Id = entry.Id,
+                Slug = entry.Slug,
+                Name = entry.Name,
+                Version = entry.Version,
+                PageUrl = entry.PageUrl,
+                Archive = Path.GetFileName(archive),
+                InstalledAt = DateTimeOffset.Now,
+                Files = result.Files,
+            };
+            ModRegistry.Save(spt, manifest);
+
+            // Updating: remove files the old version installed that the new one no longer ships.
+            var removed = 0;
+            if (previous is not null)
+            {
+                var stale = previous.Files.Except(result.Files, StringComparer.OrdinalIgnoreCase);
+                removed = ModRegistry.DeleteFiles(spt, stale, ModRegistry.ManifestPathFor(spt, entry.Kind, entry.Id)).Deleted;
+            }
+
+            entry.InstalledVersion = entry.Version;
             entry.Status = ModStatus.Installed;
-            entry.Message = result.Skipped.Count == 0
-                ? $"{result.Installed} files installed"
-                : $"{result.Installed} files installed, {result.Skipped.Count} extra files ignored (readme/source)";
+            entry.Message = $"{result.Installed} files installed" +
+                (result.Skipped.Count > 0 ? $", {result.Skipped.Count} extra files ignored (readme/source)" : "") +
+                (removed > 0 ? $", {removed} files from {previous!.Version} removed" : "");
         }
         catch (ManualInstallException ex)
         {
@@ -65,20 +85,5 @@ public sealed class ModPipeline(ModDownloader downloader)
             entry.Status = ModStatus.Failed;
             entry.Message = $"Install failed: {ex.Message}";
         }
-    }
-
-    private static Task WriteManifestAsync(ModEntry entry, SptInstall spt, ModInstaller.InstallResult result, CancellationToken ct)
-    {
-        var dir = Path.Combine(spt.Root, ManifestFolder);
-        Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, $"{entry.KindLabel.ToLowerInvariant()}-{entry.Id}-{entry.Slug}.txt");
-        string[] lines =
-        [
-            $"# {entry.Name} {entry.Version}",
-            $"# {entry.PageUrl}",
-            $"# Installed {DateTimeOffset.Now:O} from {Path.GetFileName(entry.ArchivePath)}",
-            .. result.Files,
-        ];
-        return File.WriteAllLinesAsync(path, lines, ct);
     }
 }

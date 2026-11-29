@@ -14,7 +14,8 @@ public sealed class InstalledModItem(InstalledMod mod) : INotifyPropertyChanged
     public string KindLabel => Mod.Kind.ToString();
     public string Details => Mod.Incomplete
         ? $"INCOMPLETE install (interrupted) · up to {Mod.Files.Count} files · started {Mod.InstalledAt.LocalDateTime:g} · reinstall or uninstall it"
-        : $"{Mod.Files.Count} files · installed {Mod.InstalledAt.LocalDateTime:g}";
+        : $"{Mod.Files.Count} files · installed {Mod.InstalledAt.LocalDateTime:g}" +
+          (Mod.KeptByHand ? $" · version changed by hand (files match {Mod.Archive}), left alone by updates" : "");
 
     public bool IsSelected
     {

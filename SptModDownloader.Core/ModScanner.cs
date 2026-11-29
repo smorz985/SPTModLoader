@@ -95,6 +95,7 @@ public static class ModScanner
         }
 
         var archiveFiles = IndexArchives(spt, list, cacheDir, ct);
+        var extras = CacheArchives.Load(cacheDir, spt, ct);
         var byGuid = (guids ?? new Dictionary<ModEntry, string>())
             .Where(kv => !string.IsNullOrWhiteSpace(kv.Value))
             .GroupBy(kv => kv.Value.Trim(), StringComparer.OrdinalIgnoreCase)
@@ -108,7 +109,7 @@ public static class ModScanner
         foreach (var (side, relative) in Units(spt))
         {
             ct.ThrowIfCancellationRequested();
-            items.Add(Identify(spt, side, relative, list, fileOwners, archiveFiles, byGuid, nameKeys));
+            items.Add(Identify(spt, side, relative, list, fileOwners, archiveFiles, extras, byGuid, nameKeys));
         }
 
         // List mods no folder was attributed to. Many (stickers, texture packs, Fika sync addons) put
@@ -250,6 +251,7 @@ public static class ModScanner
         IReadOnlyList<ModEntry> list,
         Dictionary<string, InstalledMod> fileOwners,
         Dictionary<string, List<ArchiveFile>> archiveFiles,
+        CacheArchives extras,
         Dictionary<string, ModEntry> byGuid,
         List<(string Key, ModEntry Entry)> nameKeys)
     {
@@ -316,6 +318,21 @@ public static class ModScanner
             // The bytes are that archive's, so its version is the true one (dll versions are often not bumped).
             return new ScannedItem(side, relative, bySize.Entry.Name, bySize.Entry.Version,
                 ScanConfidence.Verified, string.Join("; ", evidence), bySize.Entry);
+        }
+
+        // 2b. Dlls match an archive in the cache this app did not download (a version swapped in by hand).
+        if (extras.FindMatch(spt, files) is { } hand)
+        {
+            var owner = manifestEntry ?? bySize.Entry ?? guidMatch ?? MatchName(nameKeys, meta?.Name, meta?.Guid, UnitName(relative));
+            evidence.Add($"dlls match {hand.Archive.FileName} in the cache by size" +
+                (hand.Archive.Version is null ? " (no version in its name)" : ""));
+            if (manifest is not null && hand.Archive.Version is { } v && !string.Equals(v, manifest.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                evidence.Add($"this app's record says {manifest.Version}; changed by hand");
+            }
+
+            return new ScannedItem(side, relative, owner?.Name ?? meta?.Name ?? UnitName(relative), hand.Archive.Version ?? meta?.Version,
+                owner is null ? ScanConfidence.Unlisted : ScanConfidence.Verified, string.Join("; ", evidence), owner);
         }
 
         if (manifest is not null)

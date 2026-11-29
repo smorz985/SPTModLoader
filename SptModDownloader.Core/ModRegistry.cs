@@ -21,6 +21,13 @@ public sealed record InstalledMod
     /// </summary>
     public bool Incomplete { get; init; }
 
+    /// <summary>
+    /// The files were changed by hand to another version (found by matching them to an archive in the
+    /// cache). Status checks then report the list's newer version without ticking it for install.
+    /// Installing the mod from the list clears it.
+    /// </summary>
+    public bool KeptByHand { get; init; }
+
     /// <summary>Installed files, relative to the SPT root.</summary>
     public required IReadOnlyList<string> Files { get; init; }
 

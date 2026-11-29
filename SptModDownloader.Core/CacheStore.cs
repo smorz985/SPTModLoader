@@ -31,6 +31,15 @@ public static class CacheStore
         }
     }
 
+    /// <summary>File names (relative to the cache) that downloads.json maps to a mod.</summary>
+    public static HashSet<string> RecordedFiles(string cacheDir)
+    {
+        lock (Sync)
+        {
+            return LoadIndex(cacheDir).Values.Select(v => v.File).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
     public static void RecordArchive(string cacheDir, ModEntry entry, string fileName)
     {
         lock (Sync)

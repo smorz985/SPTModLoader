@@ -38,10 +38,16 @@ public static class ModStatusChecker
 
         await Task.Run(() =>
         {
+            var extras = CacheArchives.Load(cacheDir, spt, ct);
             foreach (var entry in entries)
             {
                 ct.ThrowIfCancellationRequested();
                 manifests.TryGetValue((entry.Kind, entry.Id), out var manifest);
+                if (CheckChangedByHand(entry, spt, cacheDir, manifest, extras))
+                {
+                    continue;
+                }
+
                 var othersFiles = manifests.Values
                     .Where(m => m != manifest)
                     .SelectMany(m => m.Files)
@@ -50,6 +56,91 @@ public static class ModStatusChecker
             }
         }, ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// A mod this app installed whose dlls no longer match the list version's archive (or that archive is
+    /// gone), but do match another archive in the cache: the user swapped versions by hand. Its record is
+    /// corrected and it is not ticked, so Install does not undo the change. True when it set the status.
+    /// </summary>
+    private static bool CheckChangedByHand(ModEntry entry, SptInstall spt, string cacheDir, InstalledMod? manifest, CacheArchives extras)
+    {
+        if (manifest is not { Incomplete: false })
+        {
+            return false;
+        }
+
+        if (entry.ArchivePath is not null && ListArchiveDllsOnDisk(entry.ArchivePath, spt))
+        {
+            return false; // On disk is exactly what the list's archive ships.
+        }
+
+        var match = extras.FindMatch(spt, manifest.Files);
+        var onDisk = match?.Archive.Version;
+        if (match is null || onDisk is null)
+        {
+            if (manifest.KeptByHand && !SameVersion(manifest.Version, entry.Version))
+            {
+                Kept(entry, manifest.Version, "earlier");
+                return true;
+            }
+
+            return false;
+        }
+
+        if (SameVersion(onDisk, entry.Version))
+        {
+            // The list's version, just from an archive this app did not download: adopt the archive.
+            entry.ArchivePath ??= match.Archive.Path;
+            CacheStore.RecordArchive(cacheDir, entry, match.Archive.FileName);
+            if (manifest.KeptByHand)
+            {
+                ModRegistry.Save(spt, manifest with { KeptByHand = false, Archive = match.Archive.FileName });
+            }
+
+            return false;
+        }
+
+        if (!SameVersion(onDisk, manifest.Version) || !manifest.KeptByHand || manifest.Archive != match.Archive.FileName)
+        {
+            ModRegistry.Save(spt, manifest with
+            {
+                Version = onDisk,
+                Archive = match.Archive.FileName,
+                KeptByHand = true,
+                Files = [.. manifest.Files.Union(match.Archive.Files.Keys.Where(f => File.Exists(Path.Combine(spt.Root, f))), StringComparer.OrdinalIgnoreCase)],
+            });
+        }
+
+        Kept(entry, onDisk, match.Archive.FileName);
+        return true;
+    }
+
+    private static void Kept(ModEntry entry, string? onDisk, string source)
+    {
+        entry.Progress = 1;
+        entry.InstalledVersion = onDisk;
+        Set(entry, ModStatus.Outdated,
+            $"{onDisk} on disk, changed by hand (files match {source}); left alone. Tick it to update to {entry.Version}.",
+            select: false);
+    }
+
+    /// <summary>Every dll the list's archive ships is on disk with the same size.</summary>
+    private static bool ListArchiveDllsOnDisk(string archivePath, SptInstall spt)
+    {
+        try
+        {
+            var dlls = ModInstaller.Plan(archivePath, spt).Files.Where(f => f.Target.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)).ToList();
+            return dlls.Count > 0 && dlls.All(f => new FileInfo(Path.Combine(spt.Root, f.Target)) is { Exists: true } fi && fi.Length == f.Size);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool SameVersion(string? a, string? b) =>
+        a is not null && b is not null &&
+        string.Equals(a.Trim().TrimStart('v', 'V'), b.Trim().TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase);
 
     private static string? FromManifest(ModEntry entry, string cacheDir, Dictionary<(ModKind, int), InstalledMod> manifests)
     {

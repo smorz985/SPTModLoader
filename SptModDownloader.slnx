@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="SptModDownloader.Core/SptModDownloader.Core.csproj" />
+  <Project Path="SptModDownloader/SptModDownloader.csproj" />
+</Solution>

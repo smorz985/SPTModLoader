@@ -168,8 +168,36 @@ Row templates bind to `ModEntry` (Core), `InstalledModItem`, `ScannedItem`. Smal
   (the user may be in the game). Kill a test instance instead of closing it, since closing saves settings.
 - Do not kill the user's own running instance.
 
+## Repository, releases and license
+
+- GitHub: https://github.com/smorz985/SPTModLoader (`origin`, branch `main`). Git author for this repo
+  is `Smorz <smorz987@gmail.com>` (set in the repo's local git config; history was rewritten to it).
+- `README.md` is the user-facing page; keep its feature list in step with the app.
+- Releases are made with the GitHub CLI (`gh`, logged in as smorz985). In PowerShell, refresh `PATH`
+  first if `gh` is not found:
+  `$env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")`.
+- Release steps:
+  1. Bump `<Version>` in `SptModDownloader/SptModDownloader.csproj`, commit, publish to `publish-X.Y.Z`.
+  2. `git tag -a vX.Y.Z -m "SPT Mod Installer X.Y.Z"` and push the tag.
+  3. `gh release create vX.Y.Z publish-X.Y.Z\SptModInstaller.exe LICENSE THIRD-PARTY-NOTICES.md
+     --title "SPT Mod Installer X.Y.Z" --notes-file <notes> --verify-tag`.
+  4. Notes: what changed, the backup warning, the license line (MIT; exe bundles 7-Zip under LGPL with
+     the unRAR restriction; see THIRD-PARTY-NOTICES.md) and "Not affiliated with SPT or sp-mod.com".
+- Released: v1.6.2 (first public release, 2026-11-29) with the exe, LICENSE and THIRD-PARTY-NOTICES.md.
+  The README's Getting started links to `releases/latest`.
+- License: MIT, "Copyright (c) 2026 Smorz" (`LICENSE`). The exe bundles third-party code listed in
+  `THIRD-PARTY-NOTICES.md`; update that file when a dependency is added or its version changes:
+  - 7-Zip `7z.dll` 24.07 (embedded from the SevenZipExtractor package): LGPL 2.1+ with the unRAR
+    restriction, some parts BSD 3-clause. Used unmodified and loaded as a separate dll; the notice must
+    keep the license text link and where to get its source (7-zip.org).
+  - SevenZipExtractor 1.0.19 and SharpCompress 1.0.0: MIT. (SevenZipExtractor's package states no license;
+    MIT is from its GitHub project.)
+  - Windows App SDK 2.7.0 / WinUI 3: Microsoft Software License Terms (redistributable), not MIT.
+  - .NET runtime: MIT.
+
 ## Working conventions
 
 - Ask before starting new features; small fixes are fine.
-- Commits: descriptive messages, ending with the `Co-Authored-By` trailer.
+- Commits: descriptive messages, ending with the `Co-Authored-By` trailer. Push to `origin main` when
+  asked; never force-push without asking.
 - Code style: XML doc comments explain why; user-facing text is plain English sentences.

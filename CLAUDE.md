@@ -195,6 +195,11 @@ Row templates bind to `ModEntry` (Core), `InstalledModItem`, `ScannedItem`. Smal
   - Windows App SDK 2.7.0 / WinUI 3: Microsoft Software License Terms (redistributable), not MIT.
   - .NET runtime: MIT.
 
+- Branch protection: ruleset "Protect main" on the default branch requires a pull request with 1
+  approval and code-owner review (`.github/CODEOWNERS`: `* @smorz985`), dismisses stale approvals on new
+  pushes, blocks force pushes and deletion. Repository admins (the owner) bypass it, so direct pushes to
+  `main` by the owner still work; collaborators must go through pull requests.
+
 ## Working conventions
 
 - Ask before starting new features; small fixes are fine.

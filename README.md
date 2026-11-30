@@ -60,7 +60,7 @@ installed and whether it will load.
 
 ## Getting started
 
-1. Run `SptModInstaller.exe`.
+1. Download `SptModInstaller.exe` from the [latest release](https://github.com/smorz985/SPTModLoader/releases/latest) and run it.
 2. Choose your SPT folder, and a folder to keep downloaded archives in.
 3. Close the SPT server, launcher and game, and back up your SPT folder if you have not already.
 4. In **Browse mods**, tick the mods you want and press **Download & install ticked**.

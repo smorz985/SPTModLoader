@@ -7,6 +7,24 @@ namespace SptModDownloader;
 public sealed class InstalledModItem(InstalledMod mod) : INotifyPropertyChanged
 {
     private bool _isSelected;
+    private string _updateNote = "";
+
+    /// <summary>From sp-mod.com's update check: the version to update to, when there is one.</summary>
+    public string? UpdateVersion { get; set; }
+
+    /// <summary>"Update to 1.5.0", "Up to date", "Update blocked: …".</summary>
+    public string UpdateNote
+    {
+        get => _updateNote;
+        set
+        {
+            if (_updateNote != value)
+            {
+                _updateNote = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(UpdateNote)));
+            }
+        }
+    }
 
     public InstalledMod Mod { get; } = mod;
     public string Name => Mod.Name;

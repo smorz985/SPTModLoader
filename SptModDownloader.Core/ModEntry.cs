@@ -9,7 +9,7 @@ public enum ModKind { Mod, Addon, Local }
 public enum ModStatus { Pending, Downloading, Downloaded, Installing, Installed, Partial, Outdated, Manual, Failed, Cancelled }
 
 /// <summary>
-/// One mod or addon from a list. Property changes are raised on the synchronization
+/// One mod or addon from the sp-mod.com catalog, a shared list, or a local archive. Property changes are raised on the synchronization
 /// context of whoever subscribed to <see cref="PropertyChanged"/> (the UI thread for bindings),
 /// so the downloader can update the entry from background threads.
 /// </summary>
@@ -30,10 +30,75 @@ public sealed class ModEntry : INotifyPropertyChanged
     public required int Id { get; init; }
     public required string Slug { get; init; }
     public required string Name { get; init; }
-    public string? Version { get; set; }
+    private string? _version;
+
+    public string? Version
+    {
+        get => _version;
+        set
+        {
+            if (Set(ref _version, value))
+            {
+                Raise(nameof(InstalledLabel));
+            }
+        }
+    }
     public string? SptVersion { get; init; }
 
     private readonly string? _pageUrl;
+    private string? _onDisk;
+
+    // From the sp-mod.com catalog (empty for list-only and local entries).
+    public string? Guid { get; init; }
+    public string? Teaser { get; init; }
+    public string? Thumbnail { get; init; }
+    public long Downloads { get; init; }
+    public string? Category { get; init; }
+    public bool FikaCompatible { get; init; }
+    public DateTimeOffset? Updated { get; init; }
+    public long? SizeBytes { get; init; }
+
+    /// <summary>For an addon: the mod it extends.</summary>
+    public ModEntry? Parent { get; init; }
+
+    public bool IsAddon => Kind == ModKind.Addon;
+
+    public string DownloadsLabel => Downloads switch
+    {
+        <= 0 => "",
+        < 1000 => Downloads.ToString(),
+        < 1_000_000 => $"{Downloads / 1000.0:0.#}k",
+        _ => $"{Downloads / 1_000_000.0:0.#}M",
+    };
+
+    public string DetailLabel => string.Join(" · ", new[]
+    {
+        Parent is null ? null : $"Addon for {Parent.Name}",
+        Category,
+        FikaCompatible ? "Fika" : null,
+        SizeBytes is > 0 ? FormatSize(SizeBytes.Value) : null,
+        Updated is { } u ? $"updated {u.LocalDateTime:d}" : null,
+    }.Where(x => !string.IsNullOrEmpty(x)));
+
+    /// <summary>Found on disk by its dll GUID but not installed by this app: the dll's version.</summary>
+    public string? OnDisk
+    {
+        get => _onDisk;
+        set
+        {
+            if (Set(ref _onDisk, value))
+            {
+                Raise(nameof(InstalledLabel));
+            }
+        }
+    }
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 1024 * 1024 => $"{bytes / 1024.0:0} KB",
+        < 1024L * 1024 * 1024 => $"{bytes / 1024.0 / 1024:0.#} MB",
+        _ => $"{bytes / 1024.0 / 1024 / 1024:0.##} GB",
+    };
 
     public string KindLabel => Kind.ToString();
 
@@ -62,6 +127,7 @@ public sealed class ModEntry : INotifyPropertyChanged
     {
         ModStatus.Downloading or ModStatus.Installing => $"{Status} {Progress:P0}",
         ModStatus.Outdated => "Update available",
+        ModStatus.Pending when Progress == 0 && Message.Length == 0 => "",
         _ => Status.ToString(),
     };
 
@@ -81,7 +147,17 @@ public sealed class ModEntry : INotifyPropertyChanged
 
     public double ProgressPercent => Progress * 100;
 
-    public string Message { get => _message; set => Set(ref _message, value); }
+    public string Message
+    {
+        get => _message;
+        set
+        {
+            if (Set(ref _message, value))
+            {
+                Raise(nameof(StatusLabel));
+            }
+        }
+    }
 
     public string? FileName { get => _fileName; set => Set(ref _fileName, value); }
 
@@ -98,9 +174,9 @@ public sealed class ModEntry : INotifyPropertyChanged
         }
     }
 
-    public string InstalledLabel => _installedVersion is null
-        ? ""
-        : _installedVersion == Version ? "installed" : $"installed {_installedVersion}";
+    public string InstalledLabel => _installedVersion is not null
+        ? _installedVersion == Version ? "installed" : $"installed {_installedVersion}"
+        : _onDisk is not null ? $"on disk (dll {_onDisk})" : "";
 
     /// <summary>Local path of the downloaded archive.</summary>
     public string? ArchivePath { get; set; }

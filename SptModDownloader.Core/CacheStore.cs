@@ -31,6 +31,21 @@ public static class CacheStore
         }
     }
 
+    /// <summary>The archive downloads.json records for this mod, whatever its version (the catalog may have moved on).</summary>
+    public static (string Path, string? Version)? FindRecorded(string cacheDir, ModEntry entry)
+    {
+        lock (Sync)
+        {
+            if (LoadIndex(cacheDir).TryGetValue(Key(entry.Kind, entry.Id), out var item))
+            {
+                var path = Path.Combine(cacheDir, item.File);
+                return File.Exists(path) ? (path, item.Version) : null;
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>File names (relative to the cache) that downloads.json maps to a mod.</summary>
     public static HashSet<string> RecordedFiles(string cacheDir)
     {
@@ -88,14 +103,28 @@ public static class CacheStore
         }
     }
 
+    // The catalog has ~1000 rows, each asking for its archive: read downloads.json once per change.
+    private static (string Path, DateTime Written, Dictionary<string, CachedArchive> Index)? _loaded;
+
     private static Dictionary<string, CachedArchive> LoadIndex(string cacheDir)
     {
         try
         {
             var path = Path.Combine(cacheDir, IndexFile);
-            return File.Exists(path)
-                ? JsonSerializer.Deserialize(File.ReadAllText(path), CacheJson.Default.DictionaryStringCachedArchive) ?? []
-                : [];
+            if (!File.Exists(path))
+            {
+                return [];
+            }
+
+            var written = File.GetLastWriteTimeUtc(path);
+            if (_loaded is { } l && l.Path == path && l.Written == written)
+            {
+                return new Dictionary<string, CachedArchive>(l.Index);
+            }
+
+            var index = JsonSerializer.Deserialize(File.ReadAllText(path), CacheJson.Default.DictionaryStringCachedArchive) ?? [];
+            _loaded = (path, written, index);
+            return new Dictionary<string, CachedArchive>(index);
         }
         catch (Exception ex) when (ex is IOException or JsonException)
         {

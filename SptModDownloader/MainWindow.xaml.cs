@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using SptModDownloader.Core;
@@ -12,23 +13,35 @@ namespace SptModDownloader;
 
 public sealed partial class MainWindow : Window
 {
+    private const string AllCategories = "All categories";
+
     private readonly HttpClient _http;
     private readonly ModDownloader _downloader;
     private readonly ModPipeline _pipeline;
     private readonly AppSettings _settings = AppSettings.Load();
 
+    /// <summary>Every row: the catalog for this SPT version, shared-list mods not in it, local archives.</summary>
     private readonly List<ModEntry> _all = [];
-    private readonly ObservableCollection<ModEntry> _visible = [];
+    private List<ModEntry> _visible = [];
     private readonly ObservableCollection<InstalledModItem> _installed = [];
+
+    private Catalog? _catalog;
+    private bool _catalogBusy;
+    private bool _rebuildPending;
     private ModList? _list;
+    private readonly List<ModEntry> _listEntries = [];
+    private Dictionary<string, string>? _diskGuids;
+    private bool _suppressFilter;
+    private HashSet<ModEntry> _catalogRows = [];
+
     private SptInstall? _spt;
+    private string? _sptVersion;
     private CancellationTokenSource? _cts;
 
     public MainWindow()
     {
         InitializeComponent();
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1250, 900));
-        ModsView.ItemsSource = _visible;
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(1300, 950));
         InstalledView.ItemsSource = _installed;
 
         _http = ModDownloader.CreateHttpClient(wait => DispatcherQueue.TryEnqueue(() =>
@@ -36,25 +49,42 @@ public sealed partial class MainWindow : Window
         _downloader = new ModDownloader(_http);
         _pipeline = new ModPipeline(_downloader);
 
-        SptBox.Text = _settings.SptFolder ?? "";
-        ListUrlBox.Text = _settings.ListUrl ?? ListUrlBox.Text;
+        ListUrlBox.Text = _settings.ListUrl ?? "";
         CacheBox.Text = _settings.CacheFolder ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "SPT Mods");
+        if (CacheDir() is { } cache && ListUrlBox.Text.Length > 0)
+        {
+            _list = CacheStore.LoadList(cache, ListUrlBox.Text);
+        }
+
+        // TextChanged is not raised for this first assignment, so apply it here; that loads the catalog.
+        SptBox.Text = _settings.SptFolder ?? "";
+        ApplySptFolder();
 
         Closed += (_, _) => SaveSettings();
-        LoadSavedList();
     }
+
+    private string? CacheDir() => CacheBox.Text.Trim() is { Length: > 0 } c ? c : null;
 
     // ---------- SPT folder ----------
 
-    private void OnSptChanged(object sender, TextChangedEventArgs e)
+    private void OnSptChanged(object sender, TextChangedEventArgs e) => ApplySptFolder();
+
+    private void ApplySptFolder()
     {
         _spt = SptInstall.TryDetect(SptBox.Text.Trim(), out var error);
+        var version = _spt is null ? null : ModCompatibility.SptVersion(_spt);
         SptInfo.Text = _spt is null
             ? (string.IsNullOrWhiteSpace(SptBox.Text) ? "Choose your SPT folder." : error)
-            : $"SPT found. Client mods go to BepInEx\\plugins, server mods to {Path.Combine(_spt.ServerRelative, "user", "mods")}.";
+            : $"SPT {version ?? "(version unknown)"} found. Client mods go to BepInEx\\plugins, server mods to {Path.Combine(_spt.ServerRelative, "user", "mods")}.";
         RefreshInstalled();
         UpdateButtons();
+
+        if (version != _sptVersion || _catalog is null)
+        {
+            _sptVersion = version;
+            _ = LoadCatalogAsync(online: true, full: false);
+        }
     }
 
     private async void OnBrowseSptClick(object sender, RoutedEventArgs e)
@@ -81,175 +111,256 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    // ---------- List + selection ----------
+    // ---------- Catalog ----------
 
-    private async void OnLoadClick(object sender, RoutedEventArgs e)
+    private async void OnRefreshCatalogClick(object sender, RoutedEventArgs e) => await LoadCatalogAsync(online: true, full: true);
+
+    /// <summary>
+    /// Shows the saved catalog for this SPT version straight away, then (online) brings it up to date:
+    /// only mods changed since the last fetch, unless <paramref name="full"/>. Skipped when fetched within the hour.
+    /// </summary>
+    private async Task LoadCatalogAsync(bool online, bool full)
     {
-        LoadButton.IsEnabled = false;
-        StatusText.Text = "Loading list…";
+        var version = _sptVersion;
+        if (version is null)
+        {
+            _catalog = null;
+            await BuildEntriesAsync();
+            CatalogInfo.Text = _spt is null
+                ? "Choose your SPT folder to see the mods made for its SPT version."
+                : "SPT version not found (SPT_Runtime\\SPTarkov.Server.Core.dll), so the catalog cannot be filtered.";
+            return;
+        }
+
+        var cache = CacheDir();
+        var saved = ModCatalog.Load(cache, version);
+        if (_catalog?.SptVersion != version || (saved is not null && saved.FetchedAt > _catalog.FetchedAt))
+        {
+            _catalog = saved;
+            await BuildEntriesAsync();
+        }
+
+        if (!online || _catalogBusy)
+        {
+            ShowCatalogInfo();
+            return;
+        }
+
+        if (!full && saved is not null && DateTimeOffset.UtcNow - saved.FetchedAt < TimeSpan.FromHours(1))
+        {
+            ShowCatalogInfo();
+            return;
+        }
+
+        _catalogBusy = true;
+        RefreshCatalogButton.IsEnabled = false;
         try
         {
-            var url = ListUrlBox.Text.Trim();
-            var list = await ModListScraper.LoadAsync(_http, url);
-            ShowList(list);
-            SaveSettings();
-
-            var cache = CacheBox.Text.Trim();
-            if (cache.Length > 0)
+            var progress = new Progress<string>(t => CatalogInfo.Text = t);
+            var fresh = await ModCatalog.FetchAsync(_http, version, saved, full, cache, progress, CancellationToken.None);
+            if (_sptVersion != version)
             {
-                CacheStore.SaveList(cache, url, list);
+                return;
             }
 
-            await CheckStatusAsync(online: false);
+            _catalog = fresh;
+            if (_cts is null)
+            {
+                await BuildEntriesAsync();
+            }
+            else
+            {
+                _rebuildPending = true; // Not while a download or check uses the current rows.
+            }
+
+            ShowCatalogInfo();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException or IOException)
         {
-            StatusText.Text = $"Could not load list: {ex.Message}";
+            CatalogInfo.Text = saved is null
+                ? $"Could not fetch the mod catalog from sp-mod.com: {ex.Message}"
+                : $"Showing the catalog saved {saved.FetchedAt.LocalDateTime:g}; refreshing failed: {ex.Message}";
         }
         finally
         {
-            LoadButton.IsEnabled = true;
-            UpdateButtons();
+            _catalogBusy = false;
+            RefreshCatalogButton.IsEnabled = true;
         }
     }
 
-    /// <summary>Shows the list saved by the last Load (no network), then checks it against the SPT folder.</summary>
-    private async void LoadSavedList()
+    private void ShowCatalogInfo()
     {
-        var cache = CacheBox.Text.Trim();
-        if (cache.Length == 0 || CacheStore.LoadList(cache, ListUrlBox.Text) is not { } list)
+        if (_catalog is null)
         {
             return;
         }
 
-        // TextChanged for the SPT box has not fired yet during startup.
-        _spt ??= SptInstall.TryDetect(SptBox.Text.Trim(), out _);
-        ShowList(list);
-        await CheckStatusAsync(online: false);
+        CatalogInfo.Text = $"{_catalog.Mods.Count} mods and {_all.Count(x => x.Parent is not null)} addons for SPT {_catalog.SptVersion} · " +
+                           $"from sp-mod.com {_catalog.FetchedAt.LocalDateTime:g}";
     }
 
-    private void ShowList(ModList list)
+    /// <summary>
+    /// Rebuilds the rows from the catalog, the shared list and the local archives, keeping what was ticked,
+    /// then checks them against the SPT folder.
+    /// </summary>
+    private async Task BuildEntriesAsync()
     {
-        _list = list;
+        _rebuildPending = false;
+        var ticked = _all.Where(x => x.IsSelected).Select(x => (x.Kind, x.Id)).ToHashSet();
         foreach (var old in _all)
         {
             old.PropertyChanged -= OnEntryChanged;
         }
 
         _all.Clear();
-        _all.AddRange(list.Entries);
-        var cache = CacheBox.Text.Trim();
-        if (_spt is not null && cache.Length > 0)
+        if (_catalog is not null && _sptVersion is not null)
+        {
+            _all.AddRange(ModCatalog.ToEntries(_catalog, _sptVersion));
+        }
+
+        _catalogRows = [.. _all];
+
+        var byKey = _all.GroupBy(x => (x.Kind, x.Id)).ToDictionary(g => g.Key, g => g.First());
+        _listEntries.Clear();
+        foreach (var entry in _list?.Entries ?? [])
+        {
+            // A list mod not in the catalog (made for another SPT version, or hidden): its own row.
+            if (!byKey.TryGetValue((entry.Kind, entry.Id), out var row))
+            {
+                byKey[(entry.Kind, entry.Id)] = row = entry;
+                _all.Add(entry);
+            }
+
+            _listEntries.Add(row);
+        }
+
+        if (_spt is not null && CacheDir() is { } cache)
         {
             // Archives added by hand earlier, so they can be checked and reinstalled too.
-            _all.AddRange(LocalArchive.FromManifests(ModRegistry.LoadAll(_spt), cache));
+            _all.AddRange(LocalArchive.FromManifests(ModRegistry.LoadAll(_spt), cache).Where(l => !byKey.ContainsKey((l.Kind, l.Id))));
         }
 
         foreach (var entry in _all)
         {
+            entry.IsSelected = ticked.Contains((entry.Kind, entry.Id));
             entry.PropertyChanged += OnEntryChanged;
         }
 
+        UpdateCategories();
         MarkInstalledVersions();
         ApplyFilter();
+        SharedListView.ItemsSource = _listEntries.ToList();
         UpdateSelectedText();
+        UpdateButtons();
+
+        await CheckStatusAsync(online: false);
+        await UpdateDiskBadgesAsync();
     }
 
-    private async void OnCheckClick(object sender, RoutedEventArgs e) => await CheckStatusAsync(online: true);
-
-    /// <summary>
-    /// Sets each row's status from the cache and the SPT folder and ticks unfinished mods.
-    /// Online, archives not yet matched to a mod are looked up on sp-mod.com (nothing is downloaded).
-    /// </summary>
-    private async Task CheckStatusAsync(bool online)
+    private void UpdateCategories()
     {
-        var cache = CacheBox.Text.Trim();
-        if (_spt is null || _all.Count == 0 || cache.Length == 0 || _cts is not null)
+        var current = CategoryBox.SelectedItem as string ?? AllCategories;
+        var categories = _all.Select(x => x.Category).OfType<string>().Distinct().Order(StringComparer.CurrentCultureIgnoreCase).ToList();
+        _suppressFilter = true;
+        CategoryBox.ItemsSource = new List<string> { AllCategories }.Concat(categories).ToList();
+        CategoryBox.SelectedItem = categories.Contains(current) ? current : AllCategories;
+        _suppressFilter = false;
+    }
+
+    /// <summary>Marks catalog mods found on disk by their dll GUID that this app did not install (by hand, another tool).</summary>
+    private async Task UpdateDiskBadgesAsync()
+    {
+        var spt = _spt;
+        if (spt is null)
         {
+            _diskGuids = null;
             return;
         }
 
-        await CheckEntriesAsync(_all, online);
-    }
-
-    /// <summary>Checks <paramref name="entries"/>; the summary line is only written when they are the whole list.</summary>
-    private async Task CheckEntriesAsync(IReadOnlyList<ModEntry> entries, bool online)
-    {
-        var cache = CacheBox.Text.Trim();
-        if (OtherInstanceRunning())
-        {
-            StatusText.Text = OtherInstanceMessage;
-            return;
-        }
-
-        _cts = new CancellationTokenSource();
-        SetBusy(true);
-        StatusText.Text = online ? "Checking downloads and installed files (looking up unmatched archives online)…" : "Checking installed files…";
         try
         {
-            await ModStatusChecker.CheckAsync(entries, cache, _spt!, online ? _downloader : null, _list?.TargetSptVersion, _cts.Token);
-            await Task.Yield();
-            if (entries != _all)
-            {
-                return;
-            }
+            _diskGuids = await Task.Run(() => ModCompatibility.GuidVersions(ModCompatibility.FindInstalled(spt)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
 
-            int Count(ModStatus s) => _all.Count(x => x.Status == s);
-            var mods = _all.Count(x => x.Kind == ModKind.Mod);
-            var addons = _all.Count(x => x.Kind == ModKind.Addon);
-            var local = _all.Count - mods - addons;
-            StatusText.Text =
-                $"{_list?.Name}: {mods} mods, {addons} addons{(local > 0 ? $", {local} local archives" : "")}. " +
-                $"Installed {Count(ModStatus.Installed)}, update available {Count(ModStatus.Outdated)}, partial {Count(ModStatus.Partial)}, " +
-                $"downloaded but not installed {Count(ModStatus.Downloaded)}, not downloaded {Count(ModStatus.Pending)}" +
-                (Count(ModStatus.Manual) + Count(ModStatus.Failed) > 0 ? $", needs attention {Count(ModStatus.Manual) + Count(ModStatus.Failed)}" : "") +
-                ". Unfinished ones are ticked" + (online ? "." : "; use Check status to match the rest with downloaded archives.");
-        }
-        catch (OperationCanceledException)
+        foreach (var entry in _all)
         {
-            StatusText.Text = "Check cancelled.";
+            entry.OnDisk = entry.InstalledVersion is null && entry.Guid is { } guid && _diskGuids.TryGetValue(guid.Trim(), out var v) ? v : null;
         }
-        catch (Exception ex)
+
+        if (ShowBox.SelectedIndex is 1 or 3)
         {
-            StatusText.Text = $"Check failed: {ex.Message}";
-        }
-        finally
-        {
-            _cts.Dispose();
-            _cts = null;
-            SetBusy(false);
-            RefreshInstalled();
+            ApplyFilter();
         }
     }
 
-    private const string OtherInstanceMessage =
-        "Another SPT Mod Installer is still running. Close it first so two copies don't write to the SPT folder at once.";
-
-    private static bool OtherInstanceRunning()
-    {
-        var me = Environment.ProcessId;
-        return Process.GetProcessesByName("SptModInstaller").Any(p => p.Id != me);
-    }
-
-    private void OnEntryChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName == nameof(ModEntry.IsSelected))
-        {
-            UpdateSelectedText();
-            UpdateButtons();
-        }
-    }
+    // ---------- Filter + selection ----------
 
     private void OnSearchChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
 
+    private void OnFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_suppressFilter)
+        {
+            ApplyFilter();
+        }
+    }
+
+    private void OnFilterClick(object sender, RoutedEventArgs e) => ApplyFilter();
+
     private void ApplyFilter()
     {
-        var text = SearchBox.Text.Trim();
-        _visible.Clear();
-        foreach (var entry in _all.Where(x => text.Length == 0 || x.Name.Contains(text, StringComparison.OrdinalIgnoreCase)))
+        if (ModsView is null)
         {
-            _visible.Add(entry);
+            return; // Combo boxes raise SelectionChanged during InitializeComponent.
         }
+
+        var text = SearchBox.Text.Trim();
+        var category = CategoryBox.SelectedItem as string is { } c && c != AllCategories ? c : null;
+        var fika = FikaBox.IsChecked == true;
+        var show = ShowBox.SelectedIndex;
+
+        bool Matches(ModEntry e) =>
+            (text.Length == 0 || e.Name.Contains(text, StringComparison.CurrentCultureIgnoreCase) ||
+             e.Teaser?.Contains(text, StringComparison.CurrentCultureIgnoreCase) == true) &&
+            (category is null || e.Category == category) &&
+            (!fika || e.FikaCompatible) &&
+            show switch
+            {
+                1 => e.InstalledVersion is not null || e.OnDisk is not null,
+                2 => e.Status == ModStatus.Outdated,
+                3 => e.InstalledVersion is null && e.OnDisk is null,
+                4 => e.IsSelected,
+                _ => true,
+            };
+
+        var tops = _all.Where(x => x.Parent is null).OrderBy(x => x.Kind == ModKind.Local ? 0 : 1);
+        tops = SortBox.SelectedIndex switch
+        {
+            1 => tops.ThenByDescending(x => x.Updated ?? DateTimeOffset.MinValue),
+            2 => tops.ThenBy(x => x.Name, StringComparer.CurrentCultureIgnoreCase),
+            _ => tops.ThenByDescending(x => x.Downloads),
+        };
+        var addons = _all.Where(x => x.Parent is not null).ToLookup(x => x.Parent!);
+
+        // Each addon right under its mod; a mod is shown when it or one of its addons matches.
+        var visible = new List<ModEntry>();
+        foreach (var top in tops)
+        {
+            var shownAddons = addons[top].Where(Matches).ToList();
+            if (Matches(top) || shownAddons.Count > 0)
+            {
+                visible.Add(top);
+                visible.AddRange(shownAddons);
+            }
+        }
+
+        _visible = visible;
+        ModsView.ItemsSource = visible;
+        UpdateSelectedText();
     }
 
     private void OnSelectAllClick(object sender, RoutedEventArgs e)
@@ -268,47 +379,238 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void UpdateSelectedText() =>
-        SelectedText.Text = _all.Count == 0 ? "" : $"{_all.Count(x => x.IsSelected)} of {_all.Count} selected";
-
-    // ---------- Download + install ----------
-
-    private void OnInstallClick(object sender, RoutedEventArgs e) =>
-        _ = RunAsync(_all.Where(x => x.IsSelected).ToList(), confirm: true);
-
-    private void OnRetryClick(object sender, RoutedEventArgs e) =>
-        _ = RunAsync(_all.Where(x => x.IsSelected && x.Status is ModStatus.Failed or ModStatus.Cancelled).ToList(), confirm: false);
-
-    private async Task RunAsync(List<ModEntry> targets, bool confirm)
+    private void OnEntryChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_spt is null)
+        if (e.PropertyName == nameof(ModEntry.IsSelected))
         {
-            StatusText.Text = "Choose a valid SPT folder first.";
-            SptBox.Focus(FocusState.Programmatic);
+            UpdateSelectedText();
+            UpdateButtons();
+        }
+    }
+
+    private void UpdateSelectedText() =>
+        SelectedText.Text = _all.Count == 0 ? "" : $"{_all.Count(x => x.IsSelected)} ticked · {_visible.Count} shown";
+
+    // ---------- Status ----------
+
+    private async void OnCheckClick(object sender, RoutedEventArgs e) => await CheckStatusAsync(online: true);
+
+    /// <summary>
+    /// Sets each row's status from the cache and the SPT folder. Online, installed or ticked rows whose
+    /// archive is not known yet are looked up on sp-mod.com (nothing is downloaded).
+    /// </summary>
+    private async Task CheckStatusAsync(bool online)
+    {
+        if (_spt is null || _all.Count == 0 || CacheDir() is null || _cts is not null)
+        {
             return;
         }
 
-        if (targets.Count == 0)
-        {
-            StatusText.Text = "Nothing selected.";
-            return;
-        }
+        await CheckEntriesAsync(_all, online);
+    }
 
-        var cache = CacheBox.Text.Trim();
-        if (string.IsNullOrEmpty(cache))
-        {
-            StatusText.Text = "Choose a download cache folder first.";
-            return;
-        }
-
+    /// <summary>Checks <paramref name="entries"/>; the summary line is only written when they are all rows.</summary>
+    private async Task CheckEntriesAsync(IReadOnlyList<ModEntry> entries, bool online)
+    {
+        var cache = CacheDir()!;
         if (OtherInstanceRunning())
         {
             StatusText.Text = OtherInstanceMessage;
             return;
         }
 
-        if (confirm && !await ConfirmAsync(targets.Count))
+        _cts = new CancellationTokenSource();
+        SetBusy(true);
+        StatusText.Text = online ? "Checking downloads and installed files (looking up unmatched archives online)…" : "Checking installed files…";
+        try
         {
+            await ModStatusChecker.CheckAsync(entries, cache, _spt!, online ? _downloader : null, _sptVersion ?? _list?.TargetSptVersion, _cts.Token);
+            await Task.Yield();
+            if (entries != _all)
+            {
+                return;
+            }
+
+            int Count(ModStatus s) => _all.Count(x => x.Status == s);
+            var attention = Count(ModStatus.Manual) + Count(ModStatus.Failed);
+            StatusText.Text =
+                $"Installed {Count(ModStatus.Installed)}, update available {Count(ModStatus.Outdated)}, partly installed {Count(ModStatus.Partial)}, " +
+                $"downloaded but not installed {Count(ModStatus.Downloaded)}" +
+                (attention > 0 ? $", needs attention {attention}" : "") +
+                ". Tick mods and press Download & install; mods they need are added for you.";
+            if (ShowBox.SelectedIndex is 1 or 2 or 3)
+            {
+                ApplyFilter();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText.Text = "Check cancelled.";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = $"Check failed: {ex.Message}";
+        }
+        finally
+        {
+            _cts.Dispose();
+            _cts = null;
+            SetBusy(false);
+            RefreshInstalled();
+            if (_rebuildPending)
+            {
+                // A catalog refresh finished during the check; show it once this call has unwound.
+                DispatcherQueue.TryEnqueue(() => _ = BuildEntriesAsync());
+            }
+        }
+    }
+
+    private const string OtherInstanceMessage =
+        "Another SPT Mod Installer is still running. Close it first so two copies don't write to the SPT folder at once.";
+
+    private static bool OtherInstanceRunning()
+    {
+        var me = Environment.ProcessId;
+        return Process.GetProcessesByName("SptModInstaller").Any(p => p.Id != me);
+    }
+
+    // ---------- Download + install ----------
+
+    private async void OnInstallClick(object sender, RoutedEventArgs e)
+    {
+        if (_spt is null)
+        {
+            StatusText.Text = "Choose a valid SPT folder first.";
+            return;
+        }
+
+        var targets = _all.Where(x => x.IsSelected).ToList();
+        InstallButton.IsEnabled = false;
+        StatusText.Text = "Checking which mods the ticked ones need…";
+        var (added, warnings) = await AddRequirementsAsync(targets);
+
+        // Addons after their mod, required mods in catalog order like the rest.
+        var order = _all.Select((x, i) => (x, i)).ToDictionary(p => p.x, p => p.i);
+        targets = [.. targets.OrderBy(t => order.GetValueOrDefault(t, int.MaxValue))];
+
+        var note = (added.Count > 0
+                       ? $"Also installed, because the ticked mods need them:\n{string.Join("\n", added.Select(a => $"• {a.Name} {a.Version}"))}\n\n"
+                       : "") +
+                   (warnings.Count > 0 ? $"{string.Join("\n", warnings.Select(w => $"⚠ {w}"))}\n\n" : "");
+        await RunAsync(targets, confirm: true, note);
+    }
+
+    private void OnRetryClick(object sender, RoutedEventArgs e) =>
+        _ = RunAsync(_all.Where(x => x.IsSelected && x.Status is ModStatus.Failed or ModStatus.Cancelled).ToList(), confirm: false);
+
+    /// <summary>
+    /// Ticks what the ticked mods need: an addon's mod, and the dependencies sp-mod.com resolves for this
+    /// SPT version, unless installed already (by this app, or found on disk by GUID).
+    /// </summary>
+    private async Task<(List<ModEntry> Added, List<string> Warnings)> AddRequirementsAsync(List<ModEntry> targets)
+    {
+        var added = new List<ModEntry>();
+        var warnings = new List<string>();
+        bool Have(ModEntry e) => targets.Contains(e) || e.InstalledVersion is not null || e.OnDisk is not null;
+        void Add(ModEntry e)
+        {
+            e.IsSelected = true;
+            targets.Add(e);
+            added.Add(e);
+        }
+
+        foreach (var addon in targets.Where(t => t.Parent is not null).ToList())
+        {
+            if (!Have(addon.Parent!))
+            {
+                Add(addon.Parent!);
+            }
+        }
+
+        var mods = targets.Where(t => t.Kind == ModKind.Mod && t.Version is not null).ToList();
+        if (_sptVersion is null || mods.Count == 0)
+        {
+            return (added, warnings);
+        }
+
+        try
+        {
+            var required = await ModApi.DependenciesAsync(_http, mods, _sptVersion, CancellationToken.None);
+            var byId = _all.Where(x => x.Kind == ModKind.Mod).GroupBy(x => x.Id).ToDictionary(g => g.Key, g => g.First());
+            foreach (var dep in required)
+            {
+                if (dep.Conflict)
+                {
+                    warnings.Add($"{dep.Name}: the ticked mods need versions of it that no single version satisfies.");
+                }
+
+                var onDisk = dep.Guid is not null && _diskGuids?.ContainsKey(dep.Guid) == true;
+                if (!byId.TryGetValue(dep.Id, out var entry))
+                {
+                    if (!onDisk)
+                    {
+                        warnings.Add($"{dep.Name} (needed by {dep.RequiredBy}) has no version for SPT {_sptVersion}.");
+                    }
+
+                    continue;
+                }
+
+                if (Have(entry) || onDisk)
+                {
+                    continue;
+                }
+
+                if (dep.Version is not null)
+                {
+                    entry.Version = dep.Version; // The newest version every ticked mod accepts.
+                }
+
+                Add(entry);
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException or KeyNotFoundException or InvalidOperationException)
+        {
+            warnings.Add($"Could not ask sp-mod.com which mods these need ({ex.Message}); check their pages.");
+        }
+
+        return (added, warnings);
+    }
+
+    private async Task RunAsync(List<ModEntry> targets, bool confirm, string note = "")
+    {
+        if (_spt is null)
+        {
+            StatusText.Text = "Choose a valid SPT folder first.";
+            SptBox.Focus(FocusState.Programmatic);
+            UpdateButtons();
+            return;
+        }
+
+        if (targets.Count == 0)
+        {
+            StatusText.Text = "Nothing ticked.";
+            UpdateButtons();
+            return;
+        }
+
+        if (CacheDir() is not { } cache)
+        {
+            StatusText.Text = "Choose a download cache folder first.";
+            UpdateButtons();
+            return;
+        }
+
+        if (OtherInstanceRunning())
+        {
+            StatusText.Text = OtherInstanceMessage;
+            UpdateButtons();
+            return;
+        }
+
+        if (confirm && !await ConfirmAsync(targets, note))
+        {
+            StatusText.Text = "Install cancelled.";
+            UpdateButtons();
             return;
         }
 
@@ -326,7 +628,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var parallel = double.IsNaN(ParallelBox.Value) ? 4 : (int)ParallelBox.Value;
-            await _pipeline.RunAsync(targets, cache, _spt, _list?.TargetSptVersion, parallel, _cts.Token);
+            await _pipeline.RunAsync(targets, cache, _spt, _sptVersion ?? _list?.TargetSptVersion, parallel, _cts.Token);
         }
         catch (Exception ex)
         {
@@ -342,6 +644,11 @@ public sealed partial class MainWindow : Window
 
         // Entry changes are posted to the UI thread; let them land before counting.
         await Task.Yield();
+        foreach (var entry in targets.Where(x => x.Status == ModStatus.Installed))
+        {
+            entry.IsSelected = false;
+        }
+
         var counts = string.Join(", ", targets.GroupBy(x => x.Status).Select(g => $"{g.Key}: {g.Count()}"));
         var manual = targets.Any(x => x.Status == ModStatus.Manual)
             ? " Manual items need a browser download or a hand install; see their row."
@@ -349,17 +656,35 @@ public sealed partial class MainWindow : Window
         StatusText.Text = $"{counts}.{manual} Installed mods can be removed from the Installed tab.";
         RefreshInstalled();
         UpdateButtons();
+        if (_rebuildPending)
+        {
+            await BuildEntriesAsync();
+        }
+        else
+        {
+            await UpdateDiskBadgesAsync();
+        }
     }
 
-    private async Task<bool> ConfirmAsync(int count)
+    private async Task<bool> ConfirmAsync(List<ModEntry> targets, string note)
     {
         var dialog = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
-            Title = $"Install {count} mods?",
-            Content = $"Mods will be downloaded and extracted into:\n{_spt!.Root}\n\n" +
-                      "Files with the same name are overwritten. Close the SPT server, launcher and game first, " +
-                      "and back up your SPT folder if you have not already.",
+            Title = $"Install {targets.Count} mods?",
+            Content = new ScrollViewer
+            {
+                MaxHeight = 420,
+                Content = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true,
+                    Text = note +
+                           $"Mods are downloaded and extracted into:\n{_spt!.Root}\n\n" +
+                           "Files with the same name are overwritten. Close the SPT server, launcher and game first, " +
+                           "and back up your SPT folder if you have not already.",
+                },
+            },
             PrimaryButtonText = "Install",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
@@ -375,6 +700,7 @@ public sealed partial class MainWindow : Window
         CheckButton.IsEnabled = !busy;
         CancelButton.IsEnabled = busy;
         SptBox.IsEnabled = !busy;
+        UpdateButton.IsEnabled = !busy;
         UpdateButtons();
     }
 
@@ -386,20 +712,26 @@ public sealed partial class MainWindow : Window
         RetryButton.IsEnabled = ready && _all.Any(x => x.Status is ModStatus.Failed or ModStatus.Cancelled);
     }
 
-    // ---------- Installed tab ----------
+    // ---------- Tabs ----------
 
     private void OnTabChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        var installed = sender.SelectedItem == InstalledTab;
-        var scan = sender.SelectedItem == ScanTab;
-        InstallPage.Visibility = installed || scan ? Visibility.Collapsed : Visibility.Visible;
-        InstalledPage.Visibility = installed ? Visibility.Visible : Visibility.Collapsed;
-        ScanPage.Visibility = scan ? Visibility.Visible : Visibility.Collapsed;
-        if (installed)
+        var tab = sender.SelectedItem;
+        BrowsePage.Visibility = tab == BrowseTab ? Visibility.Visible : Visibility.Collapsed;
+        InstalledPage.Visibility = tab == InstalledTab ? Visibility.Visible : Visibility.Collapsed;
+        ListsPage.Visibility = tab == ListsTab ? Visibility.Visible : Visibility.Collapsed;
+        ScanPage.Visibility = tab == ScanTab ? Visibility.Visible : Visibility.Collapsed;
+        if (tab == InstalledTab)
         {
             RefreshInstalled();
         }
+        else if (tab == BrowseTab && ShowBox.SelectedIndex == 4)
+        {
+            ApplyFilter();
+        }
     }
+
+    // ---------- Installed tab ----------
 
     private void OnRefreshInstalledClick(object sender, RoutedEventArgs e) => RefreshInstalled();
 
@@ -420,14 +752,132 @@ public sealed partial class MainWindow : Window
         MarkInstalledVersions();
     }
 
-    /// <summary>Shows on the list rows which mods are already installed, and at which version.</summary>
+    /// <summary>Shows on the rows which mods are already installed, and at which version.</summary>
     private void MarkInstalledVersions()
     {
-        var installed = _spt is null ? [] : ModRegistry.LoadAll(_spt);
+        var installed = (_spt is null ? [] : ModRegistry.LoadAll(_spt))
+            .Where(m => !m.Incomplete)
+            .GroupBy(m => (m.Kind, m.Id))
+            .ToDictionary(g => g.Key, g => g.First().Version);
         foreach (var entry in _all)
         {
-            entry.InstalledVersion = installed.FirstOrDefault(m => m.Kind == entry.Kind && m.Id == entry.Id)?.Version;
+            entry.InstalledVersion = installed.GetValueOrDefault((entry.Kind, entry.Id));
+            if (entry.InstalledVersion is not null)
+            {
+                entry.OnDisk = null;
+            }
         }
+    }
+
+    private async void OnCheckUpdatesClick(object sender, RoutedEventArgs e)
+    {
+        if (_sptVersion is null)
+        {
+            InstalledCountText.Text = "Choose your SPT folder first (its SPT version decides which updates fit).";
+            return;
+        }
+
+        var items = _installed.ToList();
+        var mods = items.Where(i => i.Mod.Kind == ModKind.Mod && !string.IsNullOrEmpty(i.Mod.Version)).ToList();
+        CheckUpdatesButton.IsEnabled = false;
+        InstalledCountText.Text = "Asking sp-mod.com…";
+        try
+        {
+            var answers = (await ModApi.UpdatesAsync(_http, mods.Select(i => (i.Mod.Id, i.Mod.Version!)).ToList(), _sptVersion, CancellationToken.None))
+                .GroupBy(u => u.ModId)
+                .ToDictionary(g => g.Key, g => g.First());
+            var updates = 0;
+            foreach (var item in items)
+            {
+                item.UpdateVersion = null;
+                if (item.Mod.Kind == ModKind.Addon)
+                {
+                    // Addons are not in the update check: compare with the catalog's version for this SPT.
+                    var row = _all.FirstOrDefault(x => x.Kind == ModKind.Addon && x.Id == item.Mod.Id);
+                    item.UpdateNote = row?.Version is { } v && SemVer.Compare(v, item.Mod.Version) > 0 ? $"Update to {v}" : "";
+                    item.UpdateVersion = item.UpdateNote.Length > 0 ? row!.Version : null;
+                }
+                else if (item.Mod.Kind == ModKind.Local)
+                {
+                    item.UpdateNote = "";
+                }
+                else if (!answers.TryGetValue(item.Mod.Id, out var u))
+                {
+                    item.UpdateNote = "sp-mod.com does not know this version, so it cannot say";
+                }
+                else
+                {
+                    item.UpdateNote = u.State switch
+                    {
+                        "update" => $"Update to {u.NewVersion}",
+                        "blocked" => $"{u.NewVersion} is out, but updating would break another installed mod ({u.Reason})",
+                        "current" => "Up to date",
+                        "incompatible" => $"Not made for SPT {_sptVersion}",
+                        _ => u.State,
+                    };
+                    item.UpdateVersion = u.State == "update" ? u.NewVersion : null;
+                }
+
+                if (item.UpdateVersion is not null)
+                {
+                    updates++;
+                    if (item.Mod.KeptByHand)
+                    {
+                        item.UpdateNote += " (you changed its version by hand, so it is not ticked)";
+                    }
+                    else
+                    {
+                        item.IsSelected = true;
+                    }
+                }
+            }
+
+            InstalledCountText.Text = $"{_installed.Count} mods installed by this app · {updates} updates for SPT {_sptVersion}" +
+                                      (updates > 0 ? " (ticked; press Update ticked)" : "");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException)
+        {
+            InstalledCountText.Text = $"Update check failed: {ex.Message}";
+        }
+        finally
+        {
+            CheckUpdatesButton.IsEnabled = true;
+        }
+    }
+
+    private async void OnUpdateClick(object sender, RoutedEventArgs e)
+    {
+        var items = _installed.Where(i => i.IsSelected && i.UpdateVersion is not null).ToList();
+        if (items.Count == 0)
+        {
+            InstalledCountText.Text = "Press Check for updates, then tick mods that have one.";
+            return;
+        }
+
+        var targets = new List<ModEntry>();
+        foreach (var item in items)
+        {
+            if (_all.FirstOrDefault(x => x.Kind == item.Mod.Kind && x.Id == item.Mod.Id) is { } entry)
+            {
+                entry.Version = item.UpdateVersion;
+                entry.IsSelected = true;
+                targets.Add(entry);
+            }
+        }
+
+        if (targets.Count == 0)
+        {
+            InstalledCountText.Text = "Those mods are not in the catalog for this SPT version.";
+            return;
+        }
+
+        // Progress shows on the Browse rows.
+        Tabs.SelectedItem = BrowseTab;
+        ShowBox.SelectedIndex = 4;
+        var (added, warnings) = await AddRequirementsAsync(targets);
+        var note = (added.Count > 0 ? $"Also installed, because the updates need them:\n{string.Join("\n", added.Select(a => $"• {a.Name} {a.Version}"))}\n\n" : "") +
+                   (warnings.Count > 0 ? $"{string.Join("\n", warnings.Select(w => $"⚠ {w}"))}\n\n" : "");
+        await RunAsync(targets, confirm: true, note);
     }
 
     private void OnSelectAllInstalledClick(object sender, RoutedEventArgs e)
@@ -529,6 +979,83 @@ public sealed partial class MainWindow : Window
         StatusText.Text = $"Uninstalled {removed} of {targets.Count} mods, {files} files deleted" +
                           (kept > 0 ? $", {kept} shared files kept for other mods" : "") +
                           (failed.Count > 0 ? $". Could not remove (is SPT running?): {string.Join("; ", failed)}" : ".");
+        foreach (var entry in _all.Where(x => targets.Any(t => t.Kind == x.Kind && t.Id == x.Id)))
+        {
+            entry.Status = ModStatus.Pending;
+            entry.Progress = 0;
+            entry.Message = "Uninstalled";
+        }
+
+        await UpdateDiskBadgesAsync();
+    }
+
+    // ---------- Shared lists ----------
+
+    private async void OnLoadClick(object sender, RoutedEventArgs e)
+    {
+        LoadButton.IsEnabled = false;
+        ListInfo.Text = "Loading list…";
+        try
+        {
+            var url = ListUrlBox.Text.Trim();
+            _list = await ModListScraper.LoadAsync(_http, url);
+            SaveSettings();
+            if (CacheDir() is { } cache)
+            {
+                CacheStore.SaveList(cache, url, _list);
+            }
+
+            await BuildEntriesAsync();
+            TickList();
+        }
+        catch (Exception ex)
+        {
+            ListInfo.Text = $"Could not load list: {ex.Message}";
+        }
+        finally
+        {
+            LoadButton.IsEnabled = _cts is null;
+            UpdateButtons();
+        }
+    }
+
+    private void OnTickListClick(object sender, RoutedEventArgs e) => TickList();
+
+    private void OnShowTickedClick(object sender, RoutedEventArgs e)
+    {
+        Tabs.SelectedItem = BrowseTab;
+        SearchBox.Text = "";
+        CategoryBox.SelectedItem = AllCategories;
+        ShowBox.SelectedIndex = 4;
+        ApplyFilter();
+    }
+
+    /// <summary>Ticks the list's mods that are not installed yet (or only partly).</summary>
+    private void TickList()
+    {
+        if (_list is null)
+        {
+            ListInfo.Text = "Load a list first.";
+            return;
+        }
+
+        var ticked = 0;
+        foreach (var entry in _listEntries)
+        {
+            entry.IsSelected = entry.Status == ModStatus.Partial || (entry.InstalledVersion is null && entry.OnDisk is null);
+            ticked += entry.IsSelected ? 1 : 0;
+        }
+
+        var inCatalog = _listEntries.Count(_catalogRows.Contains);
+        var notInCatalog = _listEntries.Count - inCatalog;
+        ListInfo.Text =
+            $"{_list.Name}: {_listEntries.Count} mods and addons" +
+            (_list.TargetSptVersion is { } listSpt && _sptVersion is not null && listSpt != _sptVersion ? $", made for SPT {listSpt} (you have {_sptVersion})" : "") +
+            (notInCatalog > 0 ? $"; {notInCatalog} are not in the catalog for your SPT version and use the list's version" : "") +
+            $". {ticked} not installed yet are ticked in Browse mods; the others are installed already. " +
+            "Install them there (Show ticked in Browse), where mods they need are added too.";
+        UpdateSelectedText();
+        ApplyFilter();
     }
 
     // ---------- Scan folders ----------
@@ -548,11 +1075,17 @@ public sealed partial class MainWindow : Window
         ScanSummary.Text = "Scanning…";
         try
         {
-            var cache = CacheBox.Text.Trim() is { Length: > 0 } c ? c : null;
+            var cache = CacheDir();
             var list = _all.ToList();
-            // GUIDs come from sp-mod.com once (two small API calls for ~100 mods), then from the cache.
-            var guids = await ModGuidLookup.GetAsync(_http, list, cache, CancellationToken.None);
-            _scan = await Task.Run(() => ModScanner.Scan(spt, list, cache, guids));
+            var guids = list.Where(x => x.Guid is not null).ToDictionary(x => x, x => x.Guid!);
+            // Shared-list mods outside the catalog: their GUIDs come from sp-mod.com once, then from the cache.
+            foreach (var (entry, guid) in await ModGuidLookup.GetAsync(_http, list.Where(x => x.Kind == ModKind.Mod && x.Guid is null).ToList(), cache, CancellationToken.None))
+            {
+                guids[entry] = guid;
+            }
+
+            var wanted = _listEntries.ToHashSet();
+            _scan = await Task.Run(() => ModScanner.Scan(spt, list, cache, guids, CancellationToken.None, wanted));
             ShowScan();
         }
         catch (Exception ex)
@@ -597,9 +1130,9 @@ public sealed partial class MainWindow : Window
             (scan.SptVersion is null ? "" : $"SPT {scan.SptVersion}. ") +
             $"{items.Count(i => i.Side == ScanSide.Client)} client plugins, {items.Count(i => i.Side == ScanSide.Server)} server mods on disk. " +
             $"Verified {N(ScanConfidence.Verified)}, tracked {N(ScanConfidence.Tracked)}, identified from dll {N(ScanConfidence.Identified)}, " +
-            $"name only {N(ScanConfidence.Likely)}, not on the list {N(ScanConfidence.Unlisted)}, unknown {N(ScanConfidence.Unknown)}. " +
-            $"List mods not installed: {N(ScanConfidence.Missing)}." +
-            (differs > 0 ? $" Version differs from the list: {differs}." : "");
+            $"name only {N(ScanConfidence.Likely)}, not on sp-mod.com for this SPT {N(ScanConfidence.Unlisted)}, unknown {N(ScanConfidence.Unknown)}." +
+            (_listEntries.Count > 0 ? $" Shared-list mods not installed: {N(ScanConfidence.Missing)}." : "") +
+            (differs > 0 ? $" Version differs from the catalog: {differs}." : "");
     }
 
     private void OnCopyScanClick(object sender, RoutedEventArgs e)
@@ -668,8 +1201,8 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Copies the archives into the cache and puts them at the top of the list (an archive that is a
-    /// list mod's download becomes that row), checks them against the SPT folder, then offers to install.
+    /// Copies the archives into the cache and puts them at the top (an archive that is a catalog or list
+    /// mod's download becomes that row), checks them against the SPT folder, then offers to install.
     /// </summary>
     private async Task AddArchivesAsync(List<string> paths)
     {
@@ -680,8 +1213,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var cache = CacheBox.Text.Trim();
-        if (_spt is null || cache.Length == 0)
+        var cache = CacheDir();
+        if (_spt is null || cache is null)
         {
             StatusText.Text = _spt is null ? "Choose a valid SPT folder first." : "Choose a download cache folder first.";
             return;
@@ -693,8 +1226,10 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        Tabs.SelectedItem = InstallTab;
+        Tabs.SelectedItem = BrowseTab;
         SearchBox.Text = "";
+        ShowBox.SelectedIndex = 0;
+        CategoryBox.SelectedItem = AllCategories;
         StatusText.Text = $"Copying {archives.Count} archives into {cache}…";
 
         var added = new List<ModEntry>();
@@ -704,11 +1239,11 @@ public sealed partial class MainWindow : Window
             try
             {
                 var fileName = Path.GetFileName(path);
-                var listRow = _all.FirstOrDefault(x => x.Kind != ModKind.Local &&
+                var row = _all.FirstOrDefault(x => x.Kind != ModKind.Local &&
                     string.Equals(Path.GetFileName(CacheStore.FindArchive(cache, x)), fileName, StringComparison.OrdinalIgnoreCase));
-                if (listRow is not null)
+                if (row is not null)
                 {
-                    added.Add(listRow);
+                    added.Add(row);
                     continue;
                 }
 

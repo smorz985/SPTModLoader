@@ -21,29 +21,34 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- SPT install -->
+        <!-- SPT install + download cache -->
         <Grid Grid.Row="0" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="3*" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="2*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <TextBox x:Name="SptBox" Header="SPT folder (mods are installed here)"
                      PlaceholderText="e.g. C:\SPT" TextChanged="OnSptChanged" />
             <Button Grid.Column="1" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowseSptClick" />
             <Button Grid.Column="2" VerticalAlignment="Bottom" Content="Open" Click="OnOpenSptClick" />
+            <TextBox x:Name="CacheBox" Grid.Column="3" Header="Download cache (archives are kept here)" />
+            <Button Grid.Column="4" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowseCacheClick" />
         </Grid>
         <TextBlock x:Name="SptInfo" Grid.Row="1" Margin="0,-8,0,0" Opacity="0.7"
                    Style="{StaticResource CaptionTextBlockStyle}" Text="Choose your SPT folder." />
 
         <SelectorBar x:Name="Tabs" Grid.Row="2" SelectionChanged="OnTabChanged">
-            <SelectorBarItem x:Name="InstallTab" Text="Install from list" IsSelected="True" />
+            <SelectorBarItem x:Name="BrowseTab" Text="Browse mods" IsSelected="True" />
             <SelectorBarItem x:Name="InstalledTab" Text="Installed" />
+            <SelectorBarItem x:Name="ListsTab" Text="Shared lists" />
             <SelectorBarItem x:Name="ScanTab" Text="Scan folders" />
         </SelectorBar>
 
-        <!-- ===== Install from list ===== -->
-        <Grid x:Name="InstallPage" Grid.Row="3" RowSpacing="12">
+        <!-- ===== Browse ===== -->
+        <Grid x:Name="BrowsePage" Grid.Row="3" RowSpacing="10">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -51,44 +56,63 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <Grid Grid.Row="0" ColumnSpacing="8">
+            <!-- Filters -->
+            <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="3*" />
+                    <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="2*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="ListUrlBox" Header="sp-mod.com list URL"
-                         Text="https://sp-mod.com/list/134107/fika-coop-w-fwends" />
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Bottom">
-                    <Button x:Name="LoadButton" Content="Load list" Style="{StaticResource AccentButtonStyle}" Click="OnLoadClick" />
+                <TextBox x:Name="SearchBox" PlaceholderText="Search name or description…" TextChanged="OnSearchChanged" />
+                <ComboBox x:Name="CategoryBox" Grid.Column="1" MinWidth="150" SelectionChanged="OnFilterChanged"
+                          ToolTipService.ToolTip="Category" />
+                <ComboBox x:Name="ShowBox" Grid.Column="2" MinWidth="150" SelectedIndex="0" SelectionChanged="OnFilterChanged">
+                    <x:String>All</x:String>
+                    <x:String>Installed</x:String>
+                    <x:String>Update available</x:String>
+                    <x:String>Not installed</x:String>
+                    <x:String>Ticked</x:String>
+                </ComboBox>
+                <ComboBox x:Name="SortBox" Grid.Column="3" MinWidth="160" SelectedIndex="0" SelectionChanged="OnFilterChanged">
+                    <x:String>Most downloaded</x:String>
+                    <x:String>Recently updated</x:String>
+                    <x:String>Name</x:String>
+                </ComboBox>
+                <CheckBox x:Name="FikaBox" Grid.Column="4" Content="Fika compatible" MinWidth="0" Click="OnFilterClick"
+                          ToolTipService.ToolTip="Only mods whose author marked this version as working with Fika" />
+                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="RefreshCatalogButton" Content="Refresh" Click="OnRefreshCatalogClick"
+                            ToolTipService.ToolTip="Fetch the whole mod catalog again from sp-mod.com (it is updated automatically for changes)" />
+                    <Button x:Name="CheckButton" Content="Check status" Click="OnCheckClick"
+                            ToolTipService.ToolTip="Compare downloaded archives of installed and ticked mods with the files in the SPT folder" />
                     <Button x:Name="AddArchiveButton" Content="Add archives…" Click="OnAddArchivesClick"
                             ToolTipService.ToolTip="Install mod archives you already have (.zip, .7z, .rar). You can also drag them onto the window." />
-                    <Button x:Name="CheckButton" Content="Check status" Click="OnCheckClick"
-                            ToolTipService.ToolTip="Match downloaded archives to the list and compare them with the files in the SPT folder. Ticks unfinished mods." />
                 </StackPanel>
-                <TextBox x:Name="CacheBox" Grid.Column="2" Header="Download cache (archives are kept here)" />
-                <Button Grid.Column="3" VerticalAlignment="Bottom" Content="Browse…" Click="OnBrowseCacheClick" />
             </Grid>
 
+            <!-- Selection + install -->
             <Grid Grid.Row="1" ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="260" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="SearchBox" PlaceholderText="Filter by name…" TextChanged="OnSearchChanged" />
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                    <Button Content="Select shown" Click="OnSelectAllClick" />
-                    <Button Content="Clear shown" Click="OnSelectNoneClick" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Tick shown" Click="OnSelectAllClick" />
+                    <Button Content="Untick shown" Click="OnSelectNoneClick" />
                     <TextBlock x:Name="SelectedText" VerticalAlignment="Center" Opacity="0.8" Text="" />
                 </StackPanel>
-                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="8">
+                <TextBlock x:Name="CatalogInfo" Grid.Column="1" VerticalAlignment="Center" Opacity="0.6" Margin="12,0"
+                           Style="{StaticResource CaptionTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
                     <NumberBox x:Name="ParallelBox" Value="4" Minimum="1" Maximum="8" SpinButtonPlacementMode="Compact"
                                ToolTipService.ToolTip="Parallel downloads" />
-                    <Button x:Name="InstallButton" Content="Download &amp; install selected" IsEnabled="False"
-                            Style="{StaticResource AccentButtonStyle}" Click="OnInstallClick" />
+                    <Button x:Name="InstallButton" Content="Download &amp; install ticked" IsEnabled="False"
+                            Style="{StaticResource AccentButtonStyle}" Click="OnInstallClick"
+                            ToolTipService.ToolTip="Mods the ticked ones need are added automatically" />
                     <Button x:Name="RetryButton" Content="Retry failed" IsEnabled="False" Click="OnRetryClick" />
                     <Button x:Name="CancelButton" Content="Cancel" IsEnabled="False" Click="OnCancelClick" />
                 </StackPanel>
@@ -101,43 +125,53 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="130" />
                     <ColumnDefinition Width="70" />
-                    <ColumnDefinition Width="200" />
-                    <ColumnDefinition Width="80" />
+                    <ColumnDefinition Width="180" />
+                    <ColumnDefinition Width="70" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="1" Text="Type" Style="{StaticResource CaptionTextBlockStyle}" />
-                <TextBlock Grid.Column="2" Text="Name" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="2" Text="Mod" Style="{StaticResource CaptionTextBlockStyle}" />
                 <TextBlock Grid.Column="3" Text="Version" Style="{StaticResource CaptionTextBlockStyle}" />
-                <TextBlock Grid.Column="4" Text="SPT" Style="{StaticResource CaptionTextBlockStyle}" />
+                <TextBlock Grid.Column="4" Text="Downloads" Style="{StaticResource CaptionTextBlockStyle}" />
                 <TextBlock Grid.Column="5" Text="Status" Style="{StaticResource CaptionTextBlockStyle}" />
             </Grid>
 
             <ListView x:Name="ModsView" Grid.Row="3" SelectionMode="None">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="core:ModEntry">
-                        <Grid ColumnSpacing="12" Padding="0,4">
+                        <Grid ColumnSpacing="12" Padding="0,6">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="32" />
                                 <ColumnDefinition Width="56" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="130" />
                                 <ColumnDefinition Width="70" />
-                                <ColumnDefinition Width="200" />
-                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="70" />
                             </Grid.ColumnDefinitions>
                             <CheckBox MinWidth="0" IsChecked="{x:Bind IsSelected, Mode=TwoWay}" />
-                            <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind KindLabel}" Opacity="0.7" />
-                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{x:Bind Message, Mode=OneWay}" Opacity="0.6" IsTextSelectionEnabled="True"
-                                           Style="{StaticResource CaptionTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                            <Border Grid.Column="1" Width="{x:Bind local:Ui.ThumbSize(IsAddon)}" Height="{x:Bind local:Ui.ThumbSize(IsAddon)}"
+                                    CornerRadius="6" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                <Image Source="{x:Bind local:Ui.Thumbnail(Thumbnail)}" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="{x:Bind local:Ui.Indent(IsAddon)}">
+                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" />
+                                <TextBlock Text="{x:Bind Teaser}" Opacity="0.75" Style="{StaticResource CaptionTextBlockStyle}"
+                                           TextTrimming="CharacterEllipsis" Visibility="{x:Bind local:Ui.VisibleIf(Teaser)}" />
+                                <TextBlock Text="{x:Bind DetailLabel}" Opacity="0.55" Style="{StaticResource CaptionTextBlockStyle}"
+                                           TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{x:Bind Message, Mode=OneWay}" Opacity="0.75" IsTextSelectionEnabled="True"
+                                           Style="{StaticResource CaptionTextBlockStyle}" TextTrimming="CharacterEllipsis"
+                                           Visibility="{x:Bind local:Ui.VisibleIf(Message), Mode=OneWay}" />
                             </StackPanel>
                             <StackPanel Grid.Column="3" VerticalAlignment="Center">
                                 <TextBlock Text="{x:Bind Version, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{x:Bind InstalledLabel, Mode=OneWay}" Opacity="0.6"
+                                <TextBlock Text="{x:Bind SptVersion}" Opacity="0.55" Style="{StaticResource CaptionTextBlockStyle}"
+                                           ToolTipService.ToolTip="SPT versions this version is made for" />
+                                <TextBlock Text="{x:Bind InstalledLabel, Mode=OneWay}"
                                            Foreground="{ThemeResource SystemFillColorSuccessBrush}"
                                            Style="{StaticResource CaptionTextBlockStyle}" />
                             </StackPanel>
-                            <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind SptVersion}" />
+                            <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind DownloadsLabel}" Opacity="0.8" />
                             <StackPanel Grid.Column="5" VerticalAlignment="Center" Spacing="2">
                                 <TextBlock Text="{x:Bind StatusLabel, Mode=OneWay}" />
                                 <ProgressBar Value="{x:Bind ProgressPercent, Mode=OneWay}" Maximum="100" />
@@ -166,12 +200,18 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button Content="Refresh" Click="OnRefreshInstalledClick" />
-                    <Button Content="Select all" Click="OnSelectAllInstalledClick" />
-                    <Button Content="Clear" Click="OnSelectNoneInstalledClick" />
+                    <Button x:Name="CheckUpdatesButton" Content="Check for updates" Click="OnCheckUpdatesClick"
+                            ToolTipService.ToolTip="Ask sp-mod.com for newer versions that work with your SPT version and the other installed mods" />
+                    <Button Content="Tick all" Click="OnSelectAllInstalledClick" />
+                    <Button Content="Untick all" Click="OnSelectNoneInstalledClick" />
                     <TextBlock x:Name="InstalledCountText" VerticalAlignment="Center" Opacity="0.8" />
                 </StackPanel>
-                <Button x:Name="UninstallButton" Grid.Column="2" Content="Uninstall selected"
-                        Style="{StaticResource AccentButtonStyle}" Click="OnUninstallClick" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="UpdateButton" Content="Update ticked" Click="OnUpdateClick"
+                            ToolTipService.ToolTip="Download and install the update for each ticked mod that has one" />
+                    <Button x:Name="UninstallButton" Content="Uninstall ticked"
+                            Style="{StaticResource AccentButtonStyle}" Click="OnUninstallClick" />
+                </StackPanel>
             </Grid>
 
             <ListView x:Name="InstalledView" Grid.Row="1" SelectionMode="None">
@@ -189,8 +229,70 @@
                             <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                 <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
                                 <TextBlock Text="{x:Bind Details}" Opacity="0.6" Style="{StaticResource CaptionTextBlockStyle}" />
+                                <TextBlock Text="{x:Bind UpdateNote, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                           Visibility="{x:Bind local:Ui.VisibleIf(UpdateNote), Mode=OneWay}" />
                             </StackPanel>
                             <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind Version}" />
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Grid>
+
+        <!-- ===== Shared lists ===== -->
+        <Grid x:Name="ListsPage" Grid.Row="3" RowSpacing="12" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="ListUrlBox" Header="sp-mod.com list someone shared"
+                         PlaceholderText="https://sp-mod.com/list/134107/fika-coop-w-fwends" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Bottom">
+                    <Button x:Name="LoadButton" Content="Load list" Style="{StaticResource AccentButtonStyle}" Click="OnLoadClick"
+                            ToolTipService.ToolTip="Read the list and tick its mods that are not installed yet in Browse mods" />
+                    <Button Content="Tick its mods again" Click="OnTickListClick" />
+                    <Button Content="Show ticked in Browse" Click="OnShowTickedClick" />
+                </StackPanel>
+            </Grid>
+            <TextBlock x:Name="ListInfo" Grid.Row="1" TextWrapping="Wrap" Opacity="0.8"
+                       Text="A shared list is a shortcut: loading one ticks its mods in Browse mods, where you install them like any other." />
+
+            <ListView x:Name="SharedListView" Grid.Row="2" SelectionMode="None">
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="core:ModEntry">
+                        <Grid ColumnSpacing="12" Padding="0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="32" />
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="130" />
+                                <ColumnDefinition Width="180" />
+                            </Grid.ColumnDefinitions>
+                            <CheckBox MinWidth="0" IsChecked="{x:Bind IsSelected, Mode=TwoWay}" />
+                            <Border Grid.Column="1" Width="40" Height="40" CornerRadius="4"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                <Image Source="{x:Bind local:Ui.Thumbnail(Thumbnail)}" Stretch="UniformToFill" />
+                            </Border>
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{x:Bind Message, Mode=OneWay}" Opacity="0.6" TextTrimming="CharacterEllipsis"
+                                           Style="{StaticResource CaptionTextBlockStyle}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind Version, Mode=OneWay}" />
+                                <TextBlock Text="{x:Bind InstalledLabel, Mode=OneWay}"
+                                           Foreground="{ThemeResource SystemFillColorSuccessBrush}"
+                                           Style="{StaticResource CaptionTextBlockStyle}" />
+                            </StackPanel>
+                            <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind StatusLabel, Mode=OneWay}" />
                         </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>
@@ -214,7 +316,7 @@
                 <Button Content="Copy report" Click="OnCopyScanClick" />
             </StackPanel>
             <TextBlock x:Name="ScanSummary" Grid.Row="1" TextWrapping="Wrap" Opacity="0.8" IsTextSelectionEnabled="True"
-                       Text="Scan reads BepInEx\plugins and user\mods and checks them the way SPT and BepInEx do: SPT version, dependencies, incompatibilities, duplicates. Verified: files match the downloaded archive byte for byte in size. Tracked: installed by this app. Identified: the dll's own GUID or name matches a list mod. Name only: just the folder name resembles one." />
+                       Text="Scan reads BepInEx\plugins and user\mods and checks them the way SPT and BepInEx do: SPT version, dependencies, incompatibilities, duplicates. Verified: files match the downloaded archive byte for byte in size. Tracked: installed by this app. Identified: the dll's own GUID or name matches an sp-mod.com mod. Name only: just the folder name resembles one." />
 
             <Grid Grid.Row="2" Padding="12,0" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
@@ -264,6 +366,6 @@
         </Grid>
 
         <TextBlock x:Name="StatusText" Grid.Row="4" TextWrapping="Wrap" IsTextSelectionEnabled="True"
-                   Text="Pick your SPT folder, load a list, tick the mods you want, then Download &amp; install. Or drag mod archives (.zip, .7z) onto the window." />
+                   Text="Pick your SPT folder to see the mods made for its SPT version. Tick the ones you want, then Download &amp; install. Or drag mod archives (.zip, .7z) onto the window." />
     </Grid>
 </Window>

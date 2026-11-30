@@ -52,6 +52,32 @@ public static class ModCompatibility
         return result;
     }
 
+    /// <summary>
+    /// Version on disk per GUID, for matching sp-mod.com GUIDs. Each dll GUID also answers for its shorter
+    /// forms ("com.chazut.orbit.server" for "com.chazut.orbit"); exact GUIDs win over shortened ones.
+    /// </summary>
+    public static Dictionary<string, string> GuidVersions(IEnumerable<InstalledDll> installed)
+    {
+        var dlls = installed.ToList();
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dll in dlls)
+        {
+            map.TryAdd(dll.Info.Guid!.Trim(), dll.Info.Version ?? "?");
+        }
+
+        foreach (var dll in dlls)
+        {
+            var g = dll.Info.Guid!.Trim();
+            while (g.Count(c => c == '.') >= 2)
+            {
+                g = g[..g.LastIndexOf('.')];
+                map.TryAdd(g, dll.Info.Version ?? "?");
+            }
+        }
+
+        return map;
+    }
+
     /// <summary>Problems per item (the top-level plugin or mod folder they are in).</summary>
     public static Dictionary<string, List<string>> Check(
         IReadOnlyList<InstalledDll> installed, string? sptVersion, Func<string, string?> nameForGuid)

@@ -30,7 +30,9 @@ public static class ModStatusChecker
             entry.ArchivePath = CacheStore.FindArchive(cacheDir, entry) ?? FromManifest(entry, cacheDir, manifests);
         }
 
-        var unknown = entries.Where(e => e.ArchivePath is null).ToList();
+        // Only rows that matter (installed or ticked): asking for every catalog row would be ~1000 requests.
+        var unknown = entries.Where(e => e.ArchivePath is null && e.Kind != ModKind.Local &&
+                                         (e.IsSelected || manifests.ContainsKey((e.Kind, e.Id)))).ToList();
         if (online is not null && unknown.Count > 0)
         {
             await online.DownloadAllAsync(unknown, cacheDir, sptVersion, 4, ct, downloadIfMissing: false).ConfigureAwait(false);
@@ -39,20 +41,31 @@ public static class ModStatusChecker
         await Task.Run(() =>
         {
             var extras = CacheArchives.Load(cacheDir, spt, ct);
+            // Which manifests list each file, to tell a mod's own files from ones another mod also ships.
+            var fileOwners = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in manifests.Values.SelectMany(m => m.Files.Distinct(StringComparer.OrdinalIgnoreCase)))
+            {
+                fileOwners[file] = fileOwners.GetValueOrDefault(file) + 1;
+            }
+
             foreach (var entry in entries)
             {
                 ct.ThrowIfCancellationRequested();
                 manifests.TryGetValue((entry.Kind, entry.Id), out var manifest);
+                if (entry.ArchivePath is null && manifest is null)
+                {
+                    // Most catalog rows: never downloaded, never installed.
+                    Evaluate(entry, spt, null, _ => false);
+                    continue;
+                }
+
                 if (CheckChangedByHand(entry, spt, cacheDir, manifest, extras))
                 {
                     continue;
                 }
 
-                var othersFiles = manifests.Values
-                    .Where(m => m != manifest)
-                    .SelectMany(m => m.Files)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                Evaluate(entry, spt, manifest, othersFiles);
+                var own = manifest?.Files.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                Evaluate(entry, spt, manifest, f => fileOwners.GetValueOrDefault(f) > (own?.Contains(f) == true ? 1 : 0));
             }
         }, ct).ConfigureAwait(false);
     }
@@ -157,7 +170,8 @@ public static class ModStatusChecker
         return null;
     }
 
-    private static void Evaluate(ModEntry entry, SptInstall spt, InstalledMod? manifest, HashSet<string> othersFiles)
+    /// <param name="othersFile">Whether another installed mod's record lists the file.</param>
+    private static void Evaluate(ModEntry entry, SptInstall spt, InstalledMod? manifest, Func<string, bool> othersFile)
     {
         entry.Progress = 0;
         entry.InstalledVersion = manifest is { Incomplete: false } ? manifest.Version : null;
@@ -169,15 +183,19 @@ public static class ModStatusChecker
                 return; // The online lookup already explained why.
             }
 
-            if (manifest is { Incomplete: false })
+            if (manifest is { Incomplete: false } && InstalledIsNewer(manifest, entry))
+            {
+                Set(entry, ModStatus.Installed, NewerMessage(manifest, entry), select: entry.IsSelected);
+            }
+            else if (manifest is { Incomplete: false })
             {
                 Set(entry, manifest.Version == entry.Version ? ModStatus.Installed : ModStatus.Outdated,
-                    manifest.Version == entry.Version ? "Installed (archive not in cache, files not checked)" : $"Installed {manifest.Version}, list has {entry.Version}",
-                    select: manifest.Version != entry.Version);
+                    manifest.Version == entry.Version ? "Installed (archive not in cache, files not checked)" : $"Installed {manifest.Version}, {entry.Version} available",
+                    select: entry.IsSelected);
             }
             else
             {
-                Set(entry, ModStatus.Pending, manifest is null ? "Not downloaded" : "Partly installed, not downloaded", select: entry.IsSelected);
+                Set(entry, ModStatus.Pending, manifest is null ? "" : "Partly installed, not downloaded", select: entry.IsSelected);
             }
 
             return;
@@ -201,7 +219,7 @@ public static class ModStatusChecker
         }
 
         // Files another installed mod also ships (a shared LICENSE, a parent's folder) say nothing about this one.
-        var own = plan.Files.Where(f => !othersFiles.Contains(f.Target)).ToList();
+        var own = plan.Files.Where(f => !othersFile(f.Target)).ToList();
         if (own.Count == 0)
         {
             own = [.. plan.Files];
@@ -211,9 +229,14 @@ public static class ModStatusChecker
         var total = own.Count;
         entry.Progress = (double)present / total;
 
-        if (manifest is { Incomplete: false } && manifest.Version != entry.Version)
+        if (manifest is { Incomplete: false } && InstalledIsNewer(manifest, entry))
         {
-            Set(entry, ModStatus.Outdated, $"Installed {manifest.Version}, list has {entry.Version}", select: true);
+            Set(entry, ModStatus.Installed, NewerMessage(manifest, entry), select: entry.IsSelected);
+        }
+        else if (manifest is { Incomplete: false } && manifest.Version != entry.Version)
+        {
+            // Not ticked: updating is the user's call (friends playing together keep the same versions).
+            Set(entry, ModStatus.Outdated, $"Installed {manifest.Version}, {entry.Version} available", select: entry.IsSelected);
         }
         else if (present == total)
         {
@@ -240,9 +263,18 @@ public static class ModStatusChecker
         }
         else
         {
-            Set(entry, ModStatus.Downloaded, "Downloaded, not installed", select: true);
+            Set(entry, ModStatus.Downloaded, "Downloaded, not installed", select: entry.IsSelected);
         }
     }
+
+    /// <summary>
+    /// Installed version is newer than the row's: e.g. the author marked it for one exact SPT version by
+    /// mistake ("4.1.3" instead of "~4.1.3"), so an older one is the newest that strictly fits. Not an update.
+    /// </summary>
+    private static bool InstalledIsNewer(InstalledMod manifest, ModEntry entry) => SemVer.Compare(manifest.Version, entry.Version) > 0;
+
+    private static string NewerMessage(InstalledMod manifest, ModEntry entry) =>
+        $"Installed {manifest.Version}, newer than {entry.Version}, the newest marked for this SPT version";
 
     private static bool IsPresent(SptInstall spt, ModInstaller.PlannedFile file)
     {

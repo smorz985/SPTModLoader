@@ -87,10 +87,12 @@ public sealed record ScannedItem(
 
     public string VersionNote => DllComparison switch
     {
-        < 0 => $"older than list (dll {DiskDllVersion} < {ListDllVersion})",
-        > 0 => $"newer than list (dll {DiskDllVersion} > {ListDllVersion})",
-        _ when VersionDiffers => $"list has {ListEntry!.Version}",
-        _ when StringsDiffer => $"list page says {ListEntry!.Version} (not comparable without its archive)",
+        < 0 => $"older than its downloaded archive (dll {DiskDllVersion} < {ListDllVersion})",
+        > 0 => $"newer than its downloaded archive (dll {DiskDllVersion} > {ListDllVersion})",
+        _ when VersionDiffers => $"sp-mod.com has {ListEntry!.Version}",
+        _ when StringsDiffer => VersionFromDllOnly
+            ? $"sp-mod.com says {ListEntry!.Version} (the dll may be numbered differently)"
+            : $"sp-mod.com has {ListEntry!.Version}",
         _ => "",
     };
 
@@ -118,7 +120,8 @@ public static class ModScanner
 
     /// <param name="guids">sp-mod.com GUID per list mod (see <see cref="ModGuidLookup"/>); lets dll metadata match exactly.</param>
     public static ScanReport Scan(SptInstall spt, IReadOnlyList<ModEntry> list, string? cacheDir,
-        IReadOnlyDictionary<ModEntry, string>? guids = null, CancellationToken ct = default)
+        IReadOnlyDictionary<ModEntry, string>? guids = null, CancellationToken ct = default,
+        IReadOnlySet<ModEntry>? reportMissing = null)
     {
         var manifests = ModRegistry.LoadAll(spt);
         var fileOwners = new Dictionary<string, InstalledMod>(StringComparer.OrdinalIgnoreCase);
@@ -157,11 +160,23 @@ public static class ModScanner
         // their files inside another mod's folder, so look for their own files directly.
         var found = items.Where(i => i.ListEntry is not null).Select(i => i.ListEntry!).ToHashSet();
         var filesByEntry = archiveFiles
-            .SelectMany(kv => kv.Value.Select(a => (Target: kv.Key, a.Entry, a.Size, a.Archive)))
+            .SelectMany(kv => kv.Value.Select(a => (Target: kv.Key, a.Entry, a.Size, a.Archive, a.Version)))
             .ToLookup(x => x.Entry);
+        var tracked = manifests.Select(m => (m.Kind, m.Id)).ToHashSet();
         foreach (var entry in list.Where(e => !found.Contains(e)))
         {
-            items.Add(FindEmbedded(spt, entry, filesByEntry[entry].Select(x => (x.Target, x.Size, x.Archive)).ToList(), manifests));
+            var wanted = reportMissing is null || reportMissing.Contains(entry);
+            if (!wanted && !filesByEntry.Contains(entry) && !tracked.Contains((entry.Kind, entry.Id)))
+            {
+                continue; // A catalog mod with nothing downloaded or recorded: nothing to look for.
+            }
+
+            var embedded = FindEmbedded(spt, entry, filesByEntry[entry].Select(x => (x.Target, x.Size, x.Archive)).ToList(), manifests,
+                filesByEntry[entry].Select(x => x.Version).FirstOrDefault());
+            if (wanted || embedded.Confidence != ScanConfidence.Missing)
+            {
+                items.Add(embedded);
+            }
         }
 
         return new ScanReport(items) { SptVersion = sptVersion };
@@ -215,7 +230,7 @@ public static class ModScanner
         return item;
     }
 
-    private static ScannedItem FindEmbedded(SptInstall spt, ModEntry entry, List<(string Target, long Size, string Archive)> files, IReadOnlyList<InstalledMod> manifests)
+    private static ScannedItem FindEmbedded(SptInstall spt, ModEntry entry, List<(string Target, long Size, string Archive)> files, IReadOnlyList<InstalledMod> manifests, string? archiveVersion)
     {
         var manifest = manifests.FirstOrDefault(m => m.Kind == entry.Kind && m.Id == entry.Id && !m.Incomplete);
         if (files.Count == 0)
@@ -234,7 +249,7 @@ public static class ModScanner
         var side = files.Any(f => f.Target.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase)) ? ScanSide.Client : ScanSide.Server;
         if (present.Count == files.Count)
         {
-            return new ScannedItem(side, Where(present), entry.Name, entry.Version, ScanConfidence.Verified,
+            return new ScannedItem(side, Where(present), entry.Name, archiveVersion, ScanConfidence.Verified,
                 $"all {files.Count} files of {files[0].Archive} present (inside another folder)", entry) { Embedded = true };
         }
 
@@ -291,7 +306,8 @@ public static class ModScanner
         }
     }
 
-    private sealed record ArchiveFile(ModEntry Entry, long Size, string Archive, string ArchivePath, string EntryKey);
+    /// <param name="Version">The mod version the archive is (it may be older than the catalog's).</param>
+    private sealed record ArchiveFile(ModEntry Entry, long Size, string Archive, string ArchivePath, string EntryKey, string? Version);
 
     /// <summary>Every file in every cached archive of the list (and of local mods), by install target.</summary>
     private static Dictionary<string, List<ArchiveFile>> IndexArchives(SptInstall spt, IReadOnlyList<ModEntry> list, string? cacheDir, CancellationToken ct)
@@ -305,7 +321,9 @@ public static class ModScanner
         foreach (var entry in list)
         {
             ct.ThrowIfCancellationRequested();
-            var archive = entry.ArchivePath is { } p && File.Exists(p) ? p : CacheStore.FindArchive(cacheDir, entry);
+            var (archive, version) = entry.ArchivePath is { } p && File.Exists(p)
+                ? (p, entry.Version)
+                : CacheStore.FindRecorded(cacheDir, entry) is { } r ? (r.Path, r.Version) : (null, null);
             if (archive is null)
             {
                 continue;
@@ -321,7 +339,7 @@ public static class ModScanner
                         index[key] = owners = [];
                     }
 
-                    owners.Add(new ArchiveFile(entry, f.Size, Path.GetFileName(archive), archive, f.EntryKey));
+                    owners.Add(new ArchiveFile(entry, f.Size, Path.GetFileName(archive), archive, f.EntryKey, version));
                 }
             }
             catch (Exception)
@@ -360,10 +378,10 @@ public static class ModScanner
         // files into another mod's folder; the folder belongs to the mod whose GUID its dll declares.
         var candidates = files
             .SelectMany(f => archiveFiles.TryGetValue(Normalize(f), out var owners)
-                ? owners.Where(o => o.Size == SafeLength(Path.Combine(spt.Root, f))).Select(o => (File: f, o.Entry, o.Archive))
+                ? owners.Where(o => o.Size == SafeLength(Path.Combine(spt.Root, f))).Select(o => (File: f, o.Entry, o.Archive, o.Version))
                 : [])
             .GroupBy(x => x.Entry)
-            .Select(g => (Entry: g.Key, Archive: g.First().Archive, Files: g.Select(x => x.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList()))
+            .Select(g => (Entry: g.Key, Archive: g.First().Archive, g.First().Version, Files: g.Select(x => x.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList()))
             .OrderByDescending(g => g.Entry == guidMatch && g.Files.Any(f => f.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
             .ThenByDescending(g => g.Files.Count)
             .ToList();
@@ -405,7 +423,7 @@ public static class ModScanner
         if (bySize.Entry is not null && dllsMatch)
         {
             // The bytes are that archive's, so its version is the true one (dll versions are often not bumped).
-            return new ScannedItem(side, relative, bySize.Entry.Name, bySize.Entry.Version,
+            return new ScannedItem(side, relative, bySize.Entry.Name, bySize.Version,
                 ScanConfidence.Verified, string.Join("; ", evidence), bySize.Entry);
         }
 

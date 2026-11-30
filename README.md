@@ -105,6 +105,12 @@ The solution has two projects:
 
 See [CLAUDE.md](CLAUDE.md) for a detailed tour of the code.
 
+## License
+
+[MIT](LICENSE): free to use, copy, modify and distribute, including commercially; keep the copyright
+notice. The released exe also contains third-party components under their own licenses, notably 7-Zip
+(LGPL with the unRAR restriction); see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 ## Disclaimer
 
 Not affiliated with SPT or sp-mod.com. Mods are made by their authors and downloaded from wherever they

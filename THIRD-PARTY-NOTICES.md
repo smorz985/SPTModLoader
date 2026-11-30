@@ -15,9 +15,8 @@ unRAR restriction (from the 7-Zip license): the unRAR code may not be used to de
 compatible archiver, or to re-create the RAR compression algorithm, which is proprietary.
 
 `7z.dll` is used unmodified as a separate library: SPT Mod Installer extracts it to
-`%LOCALAPPDATA%\SptModDownloader\7z-<size>\7z.dll` at runtime and loads it from there, so it can be
-replaced with another build of the same 7-Zip version. Its source code is available from the 7-Zip
-website above.
+`%LOCALAPPDATA%\SptModDownloader\7z-<size>\7z.dll` at runtime and loads it from there as a separate
+dynamic library. Its source code is available from the 7-Zip website above.
 
 ## SevenZipExtractor (1.0.19)
 

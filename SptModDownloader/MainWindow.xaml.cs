@@ -23,7 +23,8 @@ public sealed partial class MainWindow : Window
     /// <summary>Every row: the catalog for this SPT version, shared-list mods not in it, local archives.</summary>
     private readonly List<ModEntry> _all = [];
     private List<ModEntry> _visible = [];
-    private readonly ObservableCollection<InstalledModItem> _installed = [];
+    private readonly List<InstalledModItem> _installed = [];
+    private readonly ObservableCollection<InstalledModItem> _installedShown = [];
 
     private Catalog? _catalog;
     private bool _catalogBusy;
@@ -42,7 +43,7 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1300, 950));
-        InstalledView.ItemsSource = _installed;
+        InstalledView.ItemsSource = _installedShown;
 
         _http = ModDownloader.CreateHttpClient(wait => DispatcherQueue.TryEnqueue(() =>
             StatusText.Text = $"sp-mod.com rate limit hit; pausing {wait.TotalSeconds:0}s before continuing…"));
@@ -749,7 +750,22 @@ public sealed partial class MainWindow : Window
         InstalledCountText.Text = _spt is null
             ? "Choose your SPT folder."
             : $"{_installed.Count} mods installed by this app";
+        ApplyInstalledFilter();
         MarkInstalledVersions();
+    }
+
+    private void OnInstalledSearchChanged(object sender, TextChangedEventArgs e) => ApplyInstalledFilter();
+
+    private void ApplyInstalledFilter()
+    {
+        var text = InstalledSearchBox.Text.Trim();
+        _installedShown.Clear();
+        foreach (var item in _installed.Where(i => text.Length == 0 ||
+                                                   i.Name.Contains(text, StringComparison.CurrentCultureIgnoreCase) ||
+                                                   i.UpdateNote.Contains(text, StringComparison.CurrentCultureIgnoreCase)))
+        {
+            _installedShown.Add(item);
+        }
     }
 
     /// <summary>Shows on the rows which mods are already installed, and at which version.</summary>
@@ -834,6 +850,7 @@ public sealed partial class MainWindow : Window
 
             InstalledCountText.Text = $"{_installed.Count} mods installed by this app · {updates} updates for SPT {_sptVersion}" +
                                       (updates > 0 ? " (ticked; press Update ticked)" : "");
+            ApplyInstalledFilter(); // Notes changed; a search for "update" now finds them.
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException)
         {
@@ -882,7 +899,7 @@ public sealed partial class MainWindow : Window
 
     private void OnSelectAllInstalledClick(object sender, RoutedEventArgs e)
     {
-        foreach (var item in _installed)
+        foreach (var item in _installedShown)
         {
             item.IsSelected = true;
         }
@@ -890,7 +907,7 @@ public sealed partial class MainWindow : Window
 
     private void OnSelectNoneInstalledClick(object sender, RoutedEventArgs e)
     {
-        foreach (var item in _installed)
+        foreach (var item in _installedShown)
         {
             item.IsSelected = false;
         }

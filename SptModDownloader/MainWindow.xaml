@@ -195,8 +195,11 @@
                     <Button Content="Refresh" Click="OnRefreshInstalledClick" />
                     <Button x:Name="CheckUpdatesButton" Content="Check for updates" Click="OnCheckUpdatesClick"
                             ToolTipService.ToolTip="Ask sp-mod.com for newer versions that work with your SPT version and the other installed mods" />
-                    <Button Content="Tick all" Click="OnSelectAllInstalledClick" />
-                    <Button Content="Untick all" Click="OnSelectNoneInstalledClick" />
+                    <TextBox x:Name="InstalledSearchBox" Width="220" PlaceholderText="Search installed…"
+                             TextChanged="OnInstalledSearchChanged"
+                             ToolTipService.ToolTip="Matches the mod name or its update note (e.g. &quot;update&quot;)" />
+                    <Button Content="Tick shown" Click="OnSelectAllInstalledClick" />
+                    <Button Content="Untick shown" Click="OnSelectNoneInstalledClick" />
                     <TextBlock x:Name="InstalledCountText" VerticalAlignment="Center" Opacity="0.8" />
                 </StackPanel>
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">

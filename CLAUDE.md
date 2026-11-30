@@ -136,7 +136,7 @@ Row templates bind to `ModEntry` (Core), `InstalledModItem`, `ScannedItem`. Smal
 
 ## sp-mod.com facts
 
-- API docs: https://sp-mod.com/docs/index.html (base `/api/v0`; `openapi(1).yaml` in the repo root).
+- API docs: https://sp-mod.com/docs/index.html (base `/api/v0`; a local copy of their `openapi(1).yaml` may sit in the repo root, gitignored: do not commit it).
 - `fields=` also trims included versions (drops link/constraint) and version-only fields are rejected;
   `fields[mods]=` gives SERVER_ERROR. `sort=id` is invalid; allowed: name, downloads, favourites_count,
   endorsements_count, featured, created_at, updated_at, published_at.
